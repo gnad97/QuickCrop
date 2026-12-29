@@ -7,12 +7,12 @@ use egui_winit::winit::window::Window;
 use objc2::rc::Retained;
 use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationOptions, NSBitmapImageRep, NSCursor, NSEvent,
-    NSModalResponse, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSRunningApplication, NSScreen,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowAnimationBehavior,
-    NSWindowCollectionBehavior, NSWorkspace,
+    NSApplication, NSApplicationActivationOptions, NSCursor, NSEvent, NSModalResponse,
+    NSModalResponseOK, NSOpenPanel, NSPasteboard, NSRunningApplication, NSScreen, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
+    NSWorkspace,
 };
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFNumber, CFString, CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGDataProvider, CGDisplayCopyDisplayMode,
     CGDisplayMode, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGPreflightScreenCaptureAccess,
@@ -21,6 +21,7 @@ use objc2_core_graphics::{
 use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSError, NSNumber, NSString, NSURL, NSUserDefaults,
 };
+use objc2_image_io::{CGImageSource, kCGImagePropertyPixelHeight, kCGImagePropertyPixelWidth};
 use objc2_quartz_core::CATransaction;
 use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
@@ -478,31 +479,82 @@ pub fn open_keyboard_settings() {
     open("x-apple.systempreferences:com.apple.Keyboard-Settings.extension");
 }
 
-/// The encoded image on the clipboard, or the image file copied there.
-pub fn clipboard_image() -> Option<Vec<u8>> {
+// Bound both encoded data and the expanded BGRA buffer (256 MiB).
+const MAX_BYTES: usize = 128 * 1024 * 1024;
+const MAX_PIXELS: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, PartialEq)]
+pub enum ClipboardImage {
+    File(String),
+    Bytes(Vec<u8>),
+}
+
+pub fn clipboard_image() -> Option<ClipboardImage> {
     image_on(&NSPasteboard::generalPasteboard())
 }
 
-fn image_on(clipboard: &NSPasteboard) -> Option<Vec<u8>> {
-    // A copied file comes with a picture of its icon, so look at the file first.
+fn image_on(clipboard: &NSPasteboard) -> Option<ClipboardImage> {
+    // A copied file comes with an icon. Capture the path now, open it on the worker.
     if let Some(url) = clipboard.stringForType(&NSString::from_str("public.file-url")) {
-        let path = NSURL::URLWithString(&url)?.path()?;
-        return std::fs::read(path.to_string()).ok();
+        let url = NSURL::URLWithString(&url)?;
+        if !url.isFileURL() {
+            return None;
+        }
+        return Some(ClipboardImage::File(url.path()?.to_string()));
     }
     ["public.png", "public.tiff", "public.jpeg", "public.heic"]
         .iter()
         .find_map(|kind| clipboard.dataForType(&NSString::from_str(kind)))
-        .map(|data| data.to_vec())
+        .filter(|data| data.length() <= MAX_BYTES)
+        .map(|data| ClipboardImage::Bytes(data.to_vec()))
 }
 
-/// Decode any image format macOS knows, converted to sRGB on white.
-pub fn decode_image(data: &[u8]) -> Option<Frame> {
-    let image = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(data))?.CGImage()?;
-    let (w, h) = (CGImage::width(Some(&image)), CGImage::height(Some(&image)));
-    if w == 0 || h == 0 {
+fn valid_size(w: usize, h: usize, max_side: usize) -> bool {
+    w > 0 && h > 0 && w.max(h) <= max_side && w <= MAX_PIXELS / h
+}
+
+/// ImageIO probes the file format and dimensions before decoding any pixels.
+pub fn decode_image(data: ClipboardImage, max_side: usize) -> Option<Frame> {
+    let source = match data {
+        ClipboardImage::File(path) => {
+            let meta = std::fs::metadata(&path).ok()?;
+            if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
+                return None;
+            }
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&path));
+            // SAFETY: a local file URL, with default options.
+            unsafe { CGImageSource::with_url(NSURL::as_ref(&url), None)? }
+        }
+        ClipboardImage::Bytes(bytes) => {
+            if bytes.len() > MAX_BYTES {
+                return None;
+            }
+            // SAFETY: no options dictionary. ImageIO retains the data.
+            unsafe { CGImageSource::with_data(NSData::as_ref(&NSData::from_vec(bytes)), None)? }
+        }
+    };
+    // SAFETY: ImageIO property keys are strings and values are CF objects.
+    // The numeric types are checked before reading either dimension.
+    let (w, h) = unsafe {
+        let props = source.properties_at_index(0, None)?;
+        let props = props.cast_unchecked::<CFString, CFType>();
+        let dimension = |key: &CFString| {
+            usize::try_from(props.get(key)?.downcast_ref::<CFNumber>()?.as_i64()?).ok()
+        };
+        (
+            dimension(kCGImagePropertyPixelWidth)?,
+            dimension(kCGImagePropertyPixelHeight)?,
+        )
+    };
+    if !valid_size(w, h, max_side) {
         return None;
     }
-    let mut bgra = vec![0u8; w.checked_mul(h)?.checked_mul(4)?];
+    // SAFETY: use default decoding options for the same frame.
+    let image = unsafe { source.image_at_index(0, None)? };
+    if (CGImage::width(Some(&image)), CGImage::height(Some(&image))) != (w, h) {
+        return None;
+    }
+    let mut bgra = vec![0u8; w * h * 4];
     let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
     let layout = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
     // SAFETY: the buffer has exactly the size described and outlives the context.
@@ -534,17 +586,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn limits_decoded_pixels() {
+        assert!(valid_size(8192, 8192, 16384));
+        assert!(!valid_size(8192, 8193, 16384));
+        assert!(!valid_size(usize::MAX, usize::MAX, usize::MAX));
+        assert!(!valid_size(1, 0, 16384));
+    }
+
+    #[test]
     fn decodes_images_the_right_way_up() {
         let mut image = image::RgbaImage::from_pixel(7, 5, image::Rgba([255, 0, 0, 255]));
         image.put_pixel(0, 0, image::Rgba([0, 0, 255, 255]));
         image.put_pixel(6, 4, image::Rgba([0, 0, 0, 0]));
-        let frame = decode_image(&crate::output::png(&image).unwrap()).unwrap();
+        let png = crate::output::png(&image).unwrap();
+        assert!(decode_image(ClipboardImage::Bytes(png.clone()), 6).is_none());
+        let frame = decode_image(ClipboardImage::Bytes(png), 7).unwrap();
         assert_eq!((frame.width, frame.height), (7, 5));
         let at = |x: usize, y: usize| &frame.bgra[(y * 7 + x) * 4..][..4];
         assert_eq!(at(0, 0), [255, 0, 0, 255], "blue, stored as BGRA");
         assert_eq!(at(3, 2), [0, 0, 255, 255]);
         assert_eq!(at(6, 4), [255, 255, 255, 255], "transparent becomes white");
-        assert!(decode_image(b"not an image").is_none());
+        assert!(decode_image(ClipboardImage::Bytes(b"not an image".to_vec()), 8192).is_none());
     }
 
     #[test]
@@ -562,14 +624,26 @@ mod tests {
         let image = image::RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 255]));
         let png = crate::output::png(&image).unwrap();
         put("public.png", &png);
-        assert_eq!(image_on(&clipboard), Some(png.clone()));
+        assert_eq!(
+            image_on(&clipboard),
+            Some(ClipboardImage::Bytes(png.clone()))
+        );
 
         let path = std::env::temp_dir().join(format!("ảnh thử {}.png", std::process::id()));
         std::fs::write(&path, &png).unwrap();
         let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
         let url = url.absoluteString().unwrap().to_string();
         put("public.file-url", url.as_bytes());
-        assert_eq!(image_on(&clipboard), Some(png));
+        let file = image_on(&clipboard).unwrap();
+        assert!(matches!(file, ClipboardImage::File(_)));
+        assert_eq!(decode_image(file, 8192).unwrap().width, 3);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_BYTES as u64 + 1)
+            .unwrap();
+        assert!(decode_image(image_on(&clipboard).unwrap(), 8192).is_none());
         std::fs::remove_file(path).unwrap();
         clipboard.clearContents();
     }

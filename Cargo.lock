@@ -2657,12 +2657,14 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+ "objc2-image-io",
  "objc2-quartz-core 0.3.2",
  "objc2-screen-capture-kit",
  "objc2-service-management",
  "objc2-vision",
  "pollster",
  "tray-icon",
+ "winit",
 ]
 
 [[package]]

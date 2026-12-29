@@ -15,8 +15,34 @@ pub enum Kind {
     Highlight(Rect),
     Blur(Rect),
     Number(Pos2, u32),
-    /// Top-left position, text, and the measured size (for hit testing).
-    Text(Pos2, String, Vec2),
+    Text(TextBlock),
+}
+
+/// All dimensions are in image pixels. A click creates auto-sized text. Dragging
+/// creates a fixed width and minimum height, with room to grow downwards.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextBlock {
+    pub pos: Pos2,
+    pub text: String,
+    pub size: Vec2,
+    pub frame: Option<Vec2>,
+    // Preserve the preview's line breaks when exporting at another pixel density.
+    pub wrapped: Option<String>,
+}
+
+impl TextBlock {
+    pub fn resize_side(&mut self, left: bool, x: f32, min_width: f32) {
+        let right = self.pos.x + self.size.x;
+        self.size.x = if left {
+            self.pos.x = x.min(right - min_width);
+            right - self.pos.x
+        } else {
+            (x - self.pos.x).max(min_width)
+        };
+        let height = self.frame.map_or(0., |f| f.y);
+        self.frame = Some(vec2(self.size.x, height));
+        self.wrapped = None;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,7 +96,7 @@ impl Shape {
             Kind::Number(c, _) => {
                 Rect::from_center_size(*c, Vec2::splat(badge_radius(self.width) * 2.0))
             }
-            Kind::Text(p, _, size) => Rect::from_min_size(*p, *size),
+            Kind::Text(block) => Rect::from_min_size(block.pos, block.size),
         }
     }
 
@@ -98,7 +124,10 @@ impl Shape {
             Kind::Number(c, _) => {
                 vec![*c + Vec2::splat(badge_radius(self.width) * std::f32::consts::FRAC_1_SQRT_2)]
             }
-            Kind::Text(..) => vec![self.bounds().max],
+            Kind::Text(..) => {
+                let r = self.bounds();
+                vec![r.max, r.left_center(), r.right_center()]
+            }
             _ => EDGES.map(|e| edge_point(self.bounds(), e)).to_vec(),
         }
     }
@@ -124,10 +153,15 @@ impl Shape {
                 let width = width_for_text(to.distance(*c) / 0.75);
                 shape.set_width(width.clamp(widths.0, widths.1));
             }
-            Kind::Text(p, _, size) => {
-                let scale = (to - *p).dot(*size) / size.length_sq().max(1.0);
-                let width = width_for_text(text_size(self.width) * scale.max(0.0));
-                shape.set_width(width.clamp(widths.0, widths.1));
+            Kind::Text(block) if grip != 0 => block.resize_side(grip == 1, to.x, 1.),
+            Kind::Text(block) => {
+                let scale = (to - block.pos).dot(block.size) / block.size.length_sq().max(1.0);
+                let width = width_for_text(text_size(self.width) * scale.max(0.0))
+                    .clamp(widths.0, widths.1);
+                if let Some(frame) = &mut block.frame {
+                    *frame *= text_size(width) / text_size(self.width);
+                }
+                shape.set_width(width);
             }
         }
         shape
@@ -135,8 +169,12 @@ impl Shape {
 
     /// Change the stroke width, which also sets the size of text and number badges.
     pub fn set_width(&mut self, width: f32) {
-        if let Kind::Text(_, _, size) = &mut self.kind {
-            *size *= text_size(width) / text_size(self.width);
+        if let Kind::Text(block) = &mut self.kind {
+            block.size *= text_size(width) / text_size(self.width);
+            if let Some(frame) = block.frame {
+                block.size.x = frame.x;
+                block.wrapped = None;
+            }
         }
         self.width = width;
     }
@@ -151,7 +189,8 @@ impl Shape {
                 *b += d;
             }
             Kind::Pen(points) => points.iter_mut().for_each(|p| *p += d),
-            Kind::Number(p, _) | Kind::Text(p, _, _) => *p += d,
+            Kind::Number(p, _) => *p += d,
+            Kind::Text(block) => block.pos += d,
         }
     }
 
@@ -159,7 +198,7 @@ impl Shape {
     pub fn is_degenerate(&self) -> bool {
         match &self.kind {
             Kind::Number(..) => false,
-            Kind::Text(_, text, _) => text.trim().is_empty(),
+            Kind::Text(block) => block.text.trim().is_empty(),
             Kind::Pen(points) => points.len() < 2,
             Kind::Line(a, b) | Kind::Arrow(a, b) => a.distance(*b) < 4.0,
             _ => self.bounds().width() < 4.0 || self.bounds().height() < 4.0,
@@ -340,9 +379,10 @@ pub fn draw(painter: &Painter, shape: &Shape, xf: Xform, blurred: Blurred) {
             let font = FontId::proportional(radius * 1.2);
             painter.text(c, Align2::CENTER_CENTER, n, font, contrast(shape.color));
         }
-        Kind::Text(p, text, _) => {
+        Kind::Text(block) => {
             let font = FontId::proportional(text_size(shape.width) * xf.scale);
-            painter.text(xf.pos(*p), Align2::LEFT_TOP, text, font, shape.color);
+            let text = block.wrapped.as_ref().unwrap_or(&block.text);
+            painter.text(xf.pos(block.pos), Align2::LEFT_TOP, text, font, shape.color);
         }
     }
 }
@@ -454,6 +494,7 @@ pub fn gaussian(pixels: &[u8], w: u32, h: u32, sigma: f32) -> Vec<u8> {
 }
 
 /// One of every annotation, for tests and the headless demo.
+#[cfg(any(test, feature = "tools"))]
 pub fn samples(w: f32, h: f32) -> Vec<Shape> {
     let colors = [
         Color32::from_rgb(255, 59, 48),
@@ -490,7 +531,11 @@ pub fn samples(w: f32, h: f32) -> Vec<Shape> {
         (Kind::Number(at(0.8, 0.2), 1), 0, 8.0),
         (Kind::Number(at(0.88, 0.2), 2), 1, 8.0),
         (
-            Kind::Text(at(0.3, 0.8), "Tiếng Việt: ạ ấ ữ ợ ằ ỹ Đ".into(), Vec2::ZERO),
+            Kind::Text(TextBlock {
+                pos: at(0.3, 0.8),
+                text: "Tiếng Việt: ạ ấ ữ ợ ằ ỹ Đ".into(),
+                ..Default::default()
+            }),
             0,
             8.0,
         ),
@@ -540,8 +585,8 @@ mod tests {
     fn every_grip_follows_the_pointer() {
         for shape in samples(2000.0, 1000.0) {
             let mut shape = shape;
-            if let Kind::Text(_, _, size) = &mut shape.kind {
-                *size = vec2(300.0, 60.0);
+            if let Kind::Text(block) = &mut shape.kind {
+                block.size = vec2(300.0, 60.0);
             }
             for (i, grip) in shape.grips().into_iter().enumerate() {
                 let same = shape.with_grip_at(i, grip, (0.1, 100.0));

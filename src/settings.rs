@@ -154,8 +154,19 @@ impl Settings {
         Ok(())
     }
 
-    pub fn reset_shortcuts(&mut self) {
+    /// Reset all shortcuts together, restoring the previous bindings on refusal.
+    pub fn try_reset_shortcuts(
+        &mut self,
+        mut register: impl FnMut(&Settings) -> Vec<Command>,
+    ) -> Result<(), Command> {
+        let previous = self.shortcuts;
         self.shortcuts = Self::default().shortcuts;
+        if let Some(&conflict) = register(self).first() {
+            self.shortcuts = previous;
+            register(self);
+            return Err(conflict);
+        }
+        Ok(())
     }
 
     pub fn command_for(&self, hotkey_id: u32) -> Option<Command> {
@@ -258,12 +269,34 @@ mod tests {
         }
         s.save(&mut store);
         assert_eq!(Settings::load(&store), s);
-        s.reset_shortcuts();
+        s.try_reset_shortcuts(|_| vec![]).unwrap();
         s.save(&mut store);
         assert_eq!(
             Settings::load(&store).shortcuts,
             Settings::default().shortcuts
         );
+    }
+
+    #[test]
+    fn failed_reset_restores_all_bindings() {
+        let mut settings = Settings::default();
+        settings.assign(Command::Region, None).unwrap();
+        settings
+            .assign(Command::Screen, Some(HotKey::new(None, Code::F6)))
+            .unwrap();
+        let before = settings.clone();
+        let mut attempts = Vec::new();
+        let result = settings.try_reset_shortcuts(|wanted| {
+            attempts.push(wanted.clone());
+            if wanted == &before {
+                vec![]
+            } else {
+                vec![Command::Region]
+            }
+        });
+        assert_eq!(result, Err(Command::Region));
+        assert_eq!(attempts, vec![Settings::default(), before.clone()]);
+        assert_eq!(settings, before);
     }
 
     #[test]

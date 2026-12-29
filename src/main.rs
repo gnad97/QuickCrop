@@ -14,20 +14,30 @@ mod settings_window;
 mod tray_icons;
 mod warmup;
 
+#[cfg(feature = "tools")]
 use egui::{Pos2, Rect, pos2, vec2};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
+        #[cfg(feature = "tools")]
         ["--demo", input, out_dir] => demo(input, out_dir),
+        #[cfg(not(feature = "tools"))]
+        ["--demo" | "--bench" | "--bench-pipeline", ..] => {
+            Err("Build with --features tools to use this command".into())
+        }
         ["--ocr", input] => ocr(input),
         ["--ocr-warmup"] => warmup::run(),
         ["--ocr-languages"] => {
             println!("{}", platform::ocr_languages().join(" "));
             Ok(())
         }
+        #[cfg(feature = "tools")]
+        ["--bench-pipeline"] => bench_pipeline(),
+        #[cfg(feature = "tools")]
         ["--bench", count] => app::run(count.parse().unwrap_or(3), false),
+        #[cfg(feature = "tools")]
         ["--bench", count, "--settings"] => app::run(count.parse().unwrap_or(3), true),
         ["--launch-at-login", wanted] => launch_at_login(wanted),
         ["--settings"] => app::run(0, true),
@@ -56,6 +66,7 @@ fn ocr(input: &str) -> Result<(), String> {
 }
 
 /// Render the editor and an export from a PNG, without touching the screen.
+#[cfg(feature = "tools")]
 fn demo(input: &str, out_dir: &str) -> Result<(), String> {
     let source = image::open(input).map_err(|e| e.to_string())?.into_rgba8();
     let (width, height) = source.dimensions();
@@ -96,9 +107,10 @@ fn demo(input: &str, out_dir: &str) -> Result<(), String> {
                 .entry(egui::ViewportId::ROOT)
                 .or_default()
                 .native_pixels_per_point = Some(2.0);
-            let output = ctx.run_ui(input, |ui| {
-                overlay.ui(ui);
-            });
+            let (output, _) = overlay.run(&ctx, input);
+            if let Some((region, tx)) = overlay.request_pixels() {
+                tx.send(gpu.read_crop(&images, region)?.read()).unwrap();
+            }
             last = gpu.snapshot(&mut painter, output, [width, height]);
         }
         last
@@ -112,6 +124,10 @@ fn demo(input: &str, out_dir: &str) -> Result<(), String> {
     let mut framed = overlay::Overlay::new(images.screen.0, images.screen.1, images.size);
     framed.edit_framed();
     let framed = render(&mut framed, pos2(5.0, 5.0))?;
+    let mut measuring = overlay::Overlay::new(images.screen.0, images.screen.1, images.size);
+    measuring.edit(crop);
+    measuring.toggle_ruler(&ctx, 2.);
+    let ruler = render(&mut measuring, pos2(w * 0.25, h * 0.25))?;
     let mut settings_images = Vec::new();
     for (name, lang) in [
         ("settings-vi.png", lang::Lang::Vi),
@@ -161,6 +177,7 @@ fn demo(input: &str, out_dir: &str) -> Result<(), String> {
     save("select.png", select)?;
     save("hover.png", hover)?;
     save("editor.png", editor)?;
+    save("ruler.png", ruler)?;
     save(
         "export.png",
         gpu.export(&images, crop, &overlay.doc.shapes)?,
@@ -168,6 +185,7 @@ fn demo(input: &str, out_dir: &str) -> Result<(), String> {
 }
 
 /// Every menu bar icon on the first row, then the change to "copied" step by step.
+#[cfg(feature = "tools")]
 fn tray_preview() -> image::RgbaImage {
     use tray_icons::{SIZE, TrayImage::*, blend};
     let still = [Idle, Copied, Saved, Working, Nothing].map(|i| i.rgba());
@@ -185,4 +203,52 @@ fn tray_preview() -> image::RgbaImage {
         }
     }
     sheet
+}
+
+/// Time the capture and full-frame export without ever saving or copying pixels.
+#[cfg(feature = "tools")]
+fn bench_pipeline() -> Result<(), String> {
+    use std::time::Instant;
+    let mut gpu = gpu::Gpu::new()?;
+    let mut painter = gpu.painter();
+    let display = if platform::has_capture_permission() {
+        Some((
+            platform::query_displays()?,
+            platform::main_display().ok_or("no display")?,
+        ))
+    } else {
+        println!("No screen recording permission. Using synthetic 4K input for export only.");
+        None
+    };
+    for run in 1..=6 {
+        let start = Instant::now();
+        let frame = match &display {
+            Some((screens, id)) => platform::with_pool(|| platform::capture_display(screens, *id))?,
+            None => platform::Frame {
+                width: 3840,
+                height: 2160,
+                bgra: vec![128; 3840 * 2160 * 4],
+            },
+        };
+        let capture = start.elapsed();
+        let (w, h) = (frame.width, frame.height);
+        let images = gpu.upload(&mut painter, &gpu::Prepared::new(frame, w));
+        let crop = Rect::from_min_size(Pos2::ZERO, images.size);
+        let start = Instant::now();
+        let pending = gpu.submit_export(&images, crop, &[])?;
+        let submit = start.elapsed();
+        let result = std::thread::spawn(move || pending.read())
+            .join()
+            .map_err(|_| "readback thread failed")??;
+        let total = start.elapsed();
+        assert_eq!(result.dimensions(), (w, h));
+        let source = if display.is_some() {
+            "capture"
+        } else {
+            "synthetic"
+        };
+        println!("{run} {w}x{h} {source} {capture:.2?}, submit {submit:.2?}, export {total:.2?}");
+        gpu.release(&mut painter, images);
+    }
+    Ok(())
 }

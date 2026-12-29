@@ -7,7 +7,7 @@
 # then the permission is lost on every build.
 set -eu
 cd "$(dirname "$0")/.."
-cargo build --release
+cargo build --locked --profile compact --no-default-features
 identity=${QUICKCROP_SIGN_IDENTITY:-}
 if [ -z "$identity" ]; then
     if security find-identity -p codesigning | grep -q '"QuickCrop"'; then
@@ -23,7 +23,7 @@ cp packaging/Info.plist "$app/Contents/Info.plist"
 cp packaging/QuickCrop.icns "$app/Contents/Resources/QuickCrop.icns"
 # Replace rather than overwrite: writing into a running signed binary crashes it.
 rm -f "$app/Contents/MacOS/quickcrop"
-cp target/release/quickcrop "$app/Contents/MacOS/quickcrop"
+cp target/compact/quickcrop "$app/Contents/MacOS/quickcrop"
 codesign --force --sign "$identity" "$app"
 codesign --verify --strict "$app"
 touch "$app" # Finder caches icons by modification time

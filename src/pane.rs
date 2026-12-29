@@ -94,6 +94,12 @@ impl Pane {
         let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
         viewport.native_pixels_per_point = Some(scale);
         input.events = vec![egui::Event::PointerMoved(pos2(x, y))];
+        // The pane is reused. Cmd+C / Cmd+S can close it before winit delivers
+        // the modifier release, and hidden panes do not receive input.
+        let _ = self.input.on_window_event(
+            &self.window,
+            &WindowEvent::ModifiersChanged(Default::default()),
+        );
         self.session = Some(Session {
             overlay,
             images,
@@ -187,7 +193,13 @@ impl Pane {
 
     /// Give this display the keyboard and the selection cursor.
     pub fn take_focus(&self) {
-        self.window.focus_window();
+        // A tray command can open the editor while the app is still hidden.
+        // Explicitly unhide it before asking for the keyboard.
+        if self.is_editing() {
+            platform::show_window(&self.window);
+        } else {
+            self.window.focus_window();
+        }
         if self.is_waiting() {
             self.window.set_cursor(CursorIcon::Crosshair);
             platform::show_crosshair();
@@ -225,10 +237,9 @@ impl Pane {
             }
         }
         let input = self.input.take_egui_input(&self.window);
-        let mut action = None;
         let overlay = &mut session.overlay;
         let ctx = self.painter.ctx.clone();
-        let output = ctx.run_ui(input, |ui| action = overlay.ui(ui).or(action));
+        let (output, action) = overlay.run(&ctx, input);
         self.input
             .handle_platform_output(&self.window, output.platform_output.clone());
         let delay = output
@@ -239,6 +250,14 @@ impl Pane {
         if action.is_some() {
             gpu.skip(&mut self.painter, output);
             return Ok(action);
+        }
+        // One asynchronous read per settled crop for both HEX and ruler.
+        if let Some((crop, tx)) = overlay.request_pixels() {
+            let pending = gpu.read_crop(&session.images, crop);
+            std::thread::spawn(move || {
+                let _ = tx.send(pending.and_then(crate::gpu::Readback::read));
+            });
+            self.repaint_at = Some(Instant::now() + Duration::from_millis(5));
         }
         if frame.is_none() {
             frame = gpu.frame(surface, session.size)?;
@@ -258,15 +277,15 @@ impl Pane {
         &self,
         gpu: &mut Gpu,
         action: Action,
-    ) -> Option<Result<image::RgbaImage, String>> {
+    ) -> Option<Result<crate::gpu::Readback, String>> {
         let session = self.session.as_ref()?;
         let crop = session.overlay.selection?;
         match action {
-            Action::Cancel => None,
+            Action::Cancel | Action::CopyHex(_) => None,
             // Annotations would only get in the way of recognizing text.
-            Action::Ocr => Some(gpu.export(&session.images, crop, &[])),
+            Action::Ocr => Some(gpu.submit_export(&session.images, crop, &[])),
             Action::Copy | Action::Save => {
-                Some(gpu.export(&session.images, crop, &session.overlay.doc.shapes))
+                Some(gpu.submit_export(&session.images, crop, &session.overlay.doc.shapes))
             }
         }
     }

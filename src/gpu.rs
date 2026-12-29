@@ -21,7 +21,7 @@ pub struct Gpu {
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    export: Painter,
+    export: Option<Painter>,
 }
 
 /// An egui context with the renderer holding its textures.
@@ -30,11 +30,12 @@ pub struct Painter {
     renderer: Renderer,
 }
 
-/// Screenshot textures registered with both painters.
+/// Keep handles to the original textures for direct copies and annotated exports.
 pub struct Images {
     pub size: Vec2,
     pub screen: (TextureId, Blurred),
-    export: (TextureId, Blurred),
+    original: wgpu::TextureView,
+    blurred: wgpu::TextureView,
 }
 
 /// An image with its blurred copy, ready to be uploaded. Made off the main thread.
@@ -186,13 +187,12 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| e.to_string())?;
-        let export = Painter::new(&device);
         Ok(Self {
             instance,
             adapter,
             device,
             queue,
-            export,
+            export: None,
         })
     }
 
@@ -246,7 +246,9 @@ impl Gpu {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let layout = wgpu::TexelCopyBufferLayout {
@@ -266,21 +268,6 @@ impl Gpu {
         let covers = Vec2::new(*w as f32, *h as f32) * prepared.block as f32;
         let image = self.texture(frame.width, frame.height, &frame.bgra);
         let blurred = self.texture(*w, *h, pixels);
-        let device = &self.device;
-        let register = |renderer: &mut Renderer, filter: wgpu::FilterMode| {
-            let id = renderer.register_native_texture(device, &image, filter);
-            (
-                id,
-                Blurred {
-                    texture: renderer.register_native_texture(
-                        device,
-                        &blurred,
-                        wgpu::FilterMode::Linear,
-                    ),
-                    covers,
-                },
-            )
-        };
         // Exact pixels, unless the image has to be shrunk to fit.
         let on_screen = if prepared.shrunk {
             wgpu::FilterMode::Linear
@@ -289,21 +276,31 @@ impl Gpu {
         };
         Images {
             size,
-            screen: register(&mut painter.renderer, on_screen),
-            export: register(&mut self.export.renderer, wgpu::FilterMode::Nearest),
+            screen: (
+                painter
+                    .renderer
+                    .register_native_texture(&self.device, &image, on_screen),
+                Blurred {
+                    texture: painter.renderer.register_native_texture(
+                        &self.device,
+                        &blurred,
+                        wgpu::FilterMode::Linear,
+                    ),
+                    covers,
+                },
+            ),
+            original: image,
+            blurred,
         }
     }
 
     pub fn release(&mut self, painter: &mut Painter, images: Images) {
-        for (painter, (image, blurred)) in
-            [(painter, images.screen), (&mut self.export, images.export)]
-        {
-            painter.renderer.free_texture(&image);
-            painter.renderer.free_texture(&blurred.texture);
-        }
+        painter.renderer.free_texture(&images.screen.0);
+        painter.renderer.free_texture(&images.screen.1.texture);
+        drop(images);
         // An empty submission lets wgpu notice that the textures are unused.
         self.queue.submit([]);
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = self.device.poll(wgpu::PollType::Poll);
     }
 
     /// The next frame to draw on, or none if the surface has none to give. Waits for
@@ -346,15 +343,52 @@ impl Gpu {
         self.queue.present(frame);
     }
 
-    /// Flatten the annotated crop to RGBA pixels.
+    /// Synchronous wrapper for the headless demo and pixel tests.
+    #[cfg(any(test, feature = "tools"))]
     pub fn export(
         &mut self,
         images: &Images,
         crop: Rect,
         shapes: &[Shape],
     ) -> Result<image::RgbaImage, String> {
+        self.submit_export(images, crop, shapes)?.read()
+    }
+
+    /// Copy a whole-pixel region without flattening any annotations.
+    pub fn read_crop(&self, images: &Images, crop: Rect) -> Result<Readback, String> {
+        if !crop.is_positive()
+            || crop != crop.round()
+            || !Rect::from_min_size(Pos2::ZERO, images.size).contains_rect(crop)
+        {
+            return Err("invalid image region".into());
+        }
+        let mut source = images.original.texture().as_image_copy();
+        source.origin.x = crop.min.x as u32;
+        source.origin.y = crop.min.y as u32;
+        Self::copy_pixels(
+            &self.device,
+            &self.queue,
+            source,
+            [crop.width() as u32, crop.height() as u32],
+        )
+    }
+
+    /// Submit while the painter owns the textures. Read the result on a worker.
+    pub fn submit_export(
+        &mut self,
+        images: &Images,
+        crop: Rect,
+        shapes: &[Shape],
+    ) -> Result<Readback, String> {
         let size = [crop.width() as u32, crop.height() as u32];
-        let (image, blurred) = images.export;
+        // OCR and plain crops need only the requested rectangle. Avoid a second
+        // render target and preserve the source pixels exactly.
+        if shapes.is_empty()
+            && crop == crop.round()
+            && Rect::from_min_size(Pos2::ZERO, images.size).contains_rect(crop)
+        {
+            return self.read_crop(images, crop);
+        }
         let xf = Xform {
             scale: 1.0,
             offset: -crop.min.to_vec2(),
@@ -364,7 +398,23 @@ impl Gpu {
             max_texture_side: Some(self.max_texture_side()),
             ..Default::default()
         };
-        let output = self.export.ctx.run_ui(input, |ui| {
+        let export = self
+            .export
+            .get_or_insert_with(|| Painter::new(&self.device));
+        let image = export.renderer.register_native_texture(
+            &self.device,
+            &images.original,
+            wgpu::FilterMode::Nearest,
+        );
+        let blurred = Blurred {
+            texture: export.renderer.register_native_texture(
+                &self.device,
+                &images.blurred,
+                wgpu::FilterMode::Linear,
+            ),
+            covers: images.screen.1.covers,
+        };
+        let output = export.ctx.run_ui(input, |ui| {
             let painter = ui.painter();
             let full = Rect::from_min_size(Pos2::ZERO, images.size);
             painter.image(
@@ -377,17 +427,21 @@ impl Gpu {
                 annotate::draw(painter, shape, xf, blurred);
             }
         });
-        Self::render_offscreen((&self.device, &self.queue), &mut self.export, output, size)
+        let result = Self::render_offscreen((&self.device, &self.queue), export, output, size);
+        export.renderer.free_texture(&image);
+        export.renderer.free_texture(&blurred.texture);
+        result
     }
 
     /// Render one frame of overlay output to an image (headless demo).
+    #[cfg(feature = "tools")]
     pub fn snapshot(
         &self,
         painter: &mut Painter,
         output: FullOutput,
         size: [u32; 2],
     ) -> Result<image::RgbaImage, String> {
-        Self::render_offscreen((&self.device, &self.queue), painter, output, size)
+        Self::render_offscreen((&self.device, &self.queue), painter, output, size)?.read()
     }
 
     fn render_offscreen(
@@ -395,7 +449,10 @@ impl Gpu {
         painter: &mut Painter,
         output: FullOutput,
         [w, h]: [u32; 2],
-    ) -> Result<image::RgbaImage, String> {
+    ) -> Result<Readback, String> {
+        if w == 0 || h == 0 {
+            return Err("invalid export size".into());
+        }
         let extent = wgpu::Extent3d {
             width: w,
             height: h,
@@ -419,16 +476,34 @@ impl Gpu {
             [w, h],
         );
 
+        Self::copy_pixels(device, queue, target.as_image_copy(), [w, h])
+    }
+
+    fn copy_pixels(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: wgpu::TexelCopyTextureInfo<'_>,
+        [w, h]: [u32; 2],
+    ) -> Result<Readback, String> {
         let stride = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let bytes = u64::from(stride) * u64::from(h);
+        if bytes == 0 || bytes > device.limits().max_buffer_size {
+            return Err("invalid export size".into());
+        }
+        let extent = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: stride as u64 * h as u64,
+            size: bytes,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_buffer(
-            target.as_image_copy(),
+            source,
             wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
                 layout: wgpu::TexelCopyBufferLayout {
@@ -439,11 +514,45 @@ impl Gpu {
             },
             extent,
         );
-        queue.submit([encoder.finish()]);
+        let submission = queue.submit([encoder.finish()]);
+        Ok(Readback {
+            device: device.clone(),
+            buffer,
+            submission,
+            w,
+            h,
+            stride,
+        })
+    }
+}
+
+/// Owns all resources needed after the capture windows close.
+pub struct Readback {
+    device: wgpu::Device,
+    buffer: wgpu::Buffer,
+    submission: wgpu::SubmissionIndex,
+    w: u32,
+    h: u32,
+    stride: u32,
+}
+
+impl Readback {
+    pub fn read(self) -> Result<image::RgbaImage, String> {
+        let Self {
+            device,
+            buffer,
+            submission,
+            w,
+            h,
+            stride,
+        } = self;
         let (tx, rx) = std::sync::mpsc::channel();
         buffer.map_async(wgpu::MapMode::Read, .., move |r| drop(tx.send(r)));
         device
-            .poll(wgpu::PollType::wait_indefinitely())
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
             .map_err(|e| e.to_string())?;
         rx.recv()
             .map_err(|e| e.to_string())?
@@ -491,9 +600,16 @@ mod tests {
         let frame = noise(301, 203);
         let width = frame.width;
         let bgra = frame.bgra.clone();
-        let images = gpu.upload(&mut gpu.painter(), &Prepared::new(frame, width));
+        let mut painter = gpu.painter();
+        let images = gpu.upload(&mut painter, &Prepared::new(frame, width));
         let crop = Rect::from_min_max(pos2(17.0, 9.0), pos2(290.0, 200.0));
-        let out = gpu.export(&images, crop, &[]).unwrap();
+        let pending = gpu.submit_export(&images, crop, &[]).unwrap();
+        assert!(gpu.export.is_none(), "plain crop needs no export renderer");
+        gpu.release(&mut painter, images);
+        let out = std::thread::spawn(move || pending.read())
+            .join()
+            .unwrap()
+            .unwrap();
         assert_eq!(out.dimensions(), (273, 191));
         for (x, y, p) in out.enumerate_pixels() {
             let i = (((y + 9) * 301 + x + 17) * 4) as usize;

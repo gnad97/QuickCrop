@@ -6,7 +6,9 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use egui_winit::winit::application::ApplicationHandler;
-use egui_winit::winit::event::{ElementState, MouseButton, StartCause, WindowEvent};
+#[cfg(feature = "tools")]
+use egui_winit::winit::event::StartCause;
+use egui_winit::winit::event::{ElementState, MouseButton, WindowEvent};
 use egui_winit::winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use egui_winit::winit::window::WindowId;
 use global_hotkey::hotkey::HotKey;
@@ -35,7 +37,7 @@ enum Event {
         command: Command,
         started: Instant,
     },
-    Finished(Done),
+    Finished(Option<u64>, Done),
     /// The clipboard held something that is not a readable image.
     NoImage,
     OpenFolder,
@@ -62,6 +64,24 @@ struct Job {
     started: Instant,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CaptureState {
+    Idle,
+    Capturing,
+    Opening(Instant),
+    Editing,
+    Fading(Instant),
+}
+
+impl CaptureState {
+    fn opening(self) -> bool {
+        matches!(self, Self::Opening(_))
+    }
+    fn fading(self) -> bool {
+        matches!(self, Self::Fading(_))
+    }
+}
+
 pub struct App {
     proxy: EventLoopProxy<Event>,
     jobs: mpsc::Sender<Job>,
@@ -71,17 +91,14 @@ pub struct App {
     /// While a selection is dragged across displays: the pane whose window gets the
     /// mouse events, and the pane now showing the selection.
     carrying: Option<(usize, usize)>,
-    /// When the open capture was asked for, until its panes are visible.
-    reveal: Option<Instant>,
-    /// The overlays are fading out since then; nothing else uses them any more.
-    fading_since: Option<Instant>,
+    state: CaptureState,
+    clipboard: Arc<output::ClipboardWrites>,
     /// Who had the keyboard before the capture.
     previous_app: Option<platform::UserApp>,
     /// Check once more that the overlay got the keyboard.
     refocus_at: Option<Instant>,
     /// True while OCR models are still being prepared in the background.
     ocr_warming: Arc<AtomicBool>,
-    capturing: bool,
     asked_permission: bool,
     notice_until: Option<Instant>,
     tray: Option<TrayIcon>,
@@ -93,9 +110,12 @@ pub struct App {
     settings: Settings,
     settings_window: Option<SettingsWindow>,
     /// `--bench`: number of captures still to run, each closing itself after a moment.
+    #[cfg(feature = "tools")]
     bench: u32,
     /// Open the settings once the captures are done.
+    #[cfg(feature = "tools")]
     settings_after_bench: bool,
+    #[cfg(feature = "tools")]
     bench_close: Option<Instant>,
 }
 
@@ -111,23 +131,24 @@ pub fn run(bench: u32, open_settings: bool) -> Result<(), String> {
     }
     let event_loop: EventLoop<Event> = builder.build().map_err(|e| e.to_string())?;
     let proxy = event_loop.create_proxy();
+    let gpu = Gpu::new()?;
+    let max_side = gpu.max_texture_side();
     let (jobs, queue) = mpsc::channel();
     std::thread::spawn({
         let proxy = proxy.clone();
-        move || capture_worker(queue, proxy)
+        move || capture_worker(queue, proxy, max_side)
     });
     let mut app = App {
         proxy,
         jobs,
-        gpu: Gpu::new()?,
+        gpu,
         panes: Vec::new(),
         carrying: None,
-        reveal: None,
-        fading_since: None,
+        state: CaptureState::Idle,
+        clipboard: Arc::default(),
         previous_app: None,
         refocus_at: None,
         ocr_warming: warmup::start(),
-        capturing: false,
         asked_permission: false,
         notice_until: None,
         tray: None,
@@ -137,8 +158,11 @@ pub fn run(bench: u32, open_settings: bool) -> Result<(), String> {
         registered: Vec::new(),
         settings,
         settings_window: None,
+        #[cfg(feature = "tools")]
         bench,
+        #[cfg(feature = "tools")]
         settings_after_bench: open_settings,
+        #[cfg(feature = "tools")]
         bench_close: None,
     };
     if open_settings && bench == 0 {
@@ -147,7 +171,7 @@ pub fn run(bench: u32, open_settings: bool) -> Result<(), String> {
     event_loop.run_app(&mut app).map_err(|e| e.to_string())
 }
 
-fn capture_worker(jobs: mpsc::Receiver<Job>, proxy: EventLoopProxy<Event>) {
+fn capture_worker(jobs: mpsc::Receiver<Job>, proxy: EventLoopProxy<Event>, max_side: usize) {
     let mut known = None;
     if platform::has_capture_permission() {
         // The first capture of a process is several times slower; get it out of the way.
@@ -166,7 +190,7 @@ fn capture_worker(jobs: mpsc::Receiver<Job>, proxy: EventLoopProxy<Event>) {
     } in jobs
     {
         // Without a pool, Objective-C temporaries would pile up on this thread.
-        let shots = platform::with_pool(|| take_shots(&mut known, &displays));
+        let shots = platform::with_pool(|| take_shots(&mut known, &displays, max_side));
         if proxy
             .send_event(Event::Captured {
                 shots,
@@ -181,11 +205,18 @@ fn capture_worker(jobs: mpsc::Receiver<Job>, proxy: EventLoopProxy<Event>) {
 }
 
 /// Capture several displays at the same moment.
-fn take_shots(known: &mut Option<platform::Displays>, ids: &[u32]) -> Result<Vec<Shot>, String> {
+fn take_shots(
+    known: &mut Option<platform::Displays>,
+    ids: &[u32],
+    max_side: usize,
+) -> Result<Vec<Shot>, String> {
     let capture_all = |known: &platform::Displays| -> Result<Vec<Shot>, String> {
         let capture = |display: u32| {
             platform::with_pool(|| {
                 let frame = platform::capture_display(known, display)?;
+                if frame.width.max(frame.height) as usize > max_side {
+                    return Err(t("ảnh quá lớn", "the image is too large").into());
+                }
                 let width = frame.width;
                 let image = Prepared::new(frame, width);
                 Ok(Shot { display, image })
@@ -346,13 +377,17 @@ impl App {
         }
     }
 
+    fn try_bindings(&mut self, wanted: &Settings) -> Vec<Command> {
+        self.settings = wanted.clone();
+        self.register_hotkeys()
+            .into_iter()
+            .map(|(command, _)| command)
+            .collect()
+    }
+
     fn assign(&mut self, command: Command, key: Option<HotKey>) {
         let mut settings = self.settings.clone();
-        let result = settings.try_assign(command, key, |wanted| {
-            self.settings = wanted.clone();
-            let refused = self.register_hotkeys();
-            refused.into_iter().map(|(command, _)| command).collect()
-        });
+        let result = settings.try_assign(command, key, |wanted| self.try_bindings(wanted));
         self.settings = settings;
         let error = result.err().map(|refusal| match refusal {
             Refusal::UsedBy(other) => {
@@ -381,8 +416,20 @@ impl App {
             Change::ResetFolder => self.settings.folder = None,
             Change::Clear(command) => return self.assign(command, None),
             Change::ResetShortcuts => {
-                self.settings.reset_shortcuts();
-                self.register_hotkeys();
+                let mut defaults = self.settings.clone();
+                if let Err(command) =
+                    defaults.try_reset_shortcuts(|wanted| self.try_bindings(wanted))
+                {
+                    let message = t(
+                        "Không thể đặt lại. Phím bị trùng",
+                        "Reset failed. Shortcut in use",
+                    );
+                    if let Some(window) = &mut self.settings_window {
+                        window.ui.error = Some(format!("{message}: {}", command.label()));
+                        window.window.request_redraw();
+                    }
+                    return;
+                }
             }
             Change::Record(command) => {
                 // Otherwise pressing a current shortcut would run it.
@@ -509,7 +556,7 @@ impl App {
 
     fn capture(&mut self, command: Command) {
         self.end_fade();
-        if self.is_open() || self.capturing {
+        if self.state != CaptureState::Idle {
             return;
         }
         self.previous_app = platform::current_app();
@@ -538,14 +585,22 @@ impl App {
             Command::Screen => platform::display_under_cursor().into_iter().collect(),
             _ => platform::displays(),
         };
-        self.capturing = self
+        if displays.is_empty() {
+            return self.notice(t("Không tìm thấy màn hình", "No display found").into());
+        }
+        if self
             .jobs
             .send(Job {
                 displays,
                 command,
                 started: Instant::now(),
             })
-            .is_ok();
+            .is_ok()
+        {
+            self.state = CaptureState::Capturing;
+        } else {
+            self.notice(t("Không thể chụp màn hình", "Capture unavailable").into());
+        }
     }
 
     /// Decode the clipboard's image in the background, then edit it like a capture.
@@ -557,11 +612,12 @@ impl App {
             return self.flash(TrayImage::Nothing);
         };
         let screen_width = platform::display_pixels(display).map_or(0, |[w, _]| w);
-        self.capturing = true;
+        let max_side = self.gpu.max_texture_side();
+        self.state = CaptureState::Capturing;
         let proxy = self.proxy.clone();
         let started = Instant::now();
         std::thread::spawn(move || {
-            let event = match platform::with_pool(|| platform::decode_image(&data)) {
+            let event = match platform::with_pool(|| platform::decode_image(data, max_side)) {
                 Some(frame) => Event::Captured {
                     shots: Ok(vec![Shot {
                         display,
@@ -587,7 +643,7 @@ impl App {
         let captured = started.elapsed();
         let connected = platform::displays();
         self.panes.retain(|p| connected.contains(&p.display));
-        self.reveal = Some(started);
+        self.state = CaptureState::Opening(started);
         for shot in shots {
             if shot.image.largest_side() as usize > self.gpu.max_texture_side() {
                 return Err(t("ảnh quá lớn", "the image is too large").into());
@@ -621,7 +677,7 @@ impl App {
             }
         };
         let mut open = self.panes.iter().filter(|p| p.is_open());
-        if self.reveal.is_some() && open.all(Pane::is_drawn) {
+        if self.state.opening() && open.all(Pane::is_drawn) {
             self.reveal();
         }
         if let Some(action) = action {
@@ -675,9 +731,11 @@ impl App {
         }
         self.focus_pane_under_cursor();
         self.refocus_at = Some(Instant::now() + Duration::from_millis(120));
-        if let Some(started) = self.reveal.take() {
+        if let CaptureState::Opening(started) = self.state {
+            self.state = CaptureState::Editing;
             println!("hotkey to overlay: {:.0} ms", ms(started.elapsed()));
         }
+        #[cfg(feature = "tools")]
         if self.bench > 0 {
             self.bench_close = Some(Instant::now() + Duration::from_secs(1));
         }
@@ -695,7 +753,7 @@ impl App {
     /// The picture on the overlay is from when the capture started. Fading hides the
     /// jump to what the screen shows by now.
     fn fade(&mut self, now: Instant) {
-        let Some(since) = self.fading_since else {
+        let CaptureState::Fading(since) = self.state else {
             return;
         };
         let t = now.duration_since(since).as_secs_f32() / FADE.as_secs_f32();
@@ -709,7 +767,7 @@ impl App {
     }
 
     fn end_fade(&mut self) {
-        if self.fading_since.is_none() {
+        if !self.state.fading() {
             return;
         }
         self.close_panes();
@@ -722,13 +780,13 @@ impl App {
         for pane in self.panes.iter_mut().filter(|p| p.is_open()) {
             pane.close(&mut self.gpu);
         }
-        self.fading_since = None;
+        self.state = CaptureState::Idle;
         self.carrying = None;
-        self.reveal = None;
         self.refocus_at = None;
         platform::release_free_memory();
     }
 
+    #[cfg(feature = "tools")]
     fn bench_next(&self) {
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
@@ -739,12 +797,12 @@ impl App {
 
     /// End the capture on all displays, using the selection made on one of them.
     fn finish(&mut self, pane: usize, action: Action) {
-        if self.fading_since.is_some() || !self.is_open() {
+        if self.state.fading() || !self.is_open() {
             return;
         }
         // Show at once that it is over; the rest takes a moment.
         let now = Instant::now();
-        self.fading_since = Some(now);
+        self.state = CaptureState::Fading(now);
         self.fade(now + Duration::from_millis(12));
         platform::show_changes_now();
         for pane in self.panes.iter().filter(|p| p.is_open()) {
@@ -754,6 +812,18 @@ impl App {
             && self.settings_window.is_none()
         {
             platform::give_focus_to(&app);
+        }
+        // Tab ends the capture with text only. Never submit an image export.
+        if let Action::CopyHex(rgb) = action {
+            let id = self.clipboard.reserve();
+            match self
+                .clipboard
+                .write(id, || output::copy_text(crate::overlay::hex(rgb)))
+            {
+                Ok(()) => self.flash(TrayImage::Copied),
+                Err(e) => self.notice(format!("{}: {e}", t("Lỗi", "Error"))),
+            }
+            return;
         }
         let result = self
             .panes
@@ -767,22 +837,31 @@ impl App {
         }
         let proxy = self.proxy.clone();
         let folder = self.settings.save_folder();
+        let clipboard = self.clipboard.clone();
+        let ticket = matches!(action, Action::Copy | Action::Ocr).then(|| clipboard.reserve());
         std::thread::spawn(move || {
             let done = platform::with_pool(|| {
-                result.and_then(|image| match action {
-                    Action::Save => output::save(&image, &folder).map(|_| Done::Saved),
-                    Action::Ocr => {
-                        let text = platform::recognize_text(&output::png(&image)?)?;
-                        if text.is_empty() {
-                            return Ok(Done::NoText);
+                result
+                    .and_then(crate::gpu::Readback::read)
+                    .and_then(|image| match (action, ticket) {
+                        (Action::Save, None) => output::save(&image, &folder).map(|_| Done::Saved),
+                        (Action::Ocr, Some(id)) => {
+                            let text = platform::recognize_text(&output::png(&image)?)?;
+                            if text.is_empty() {
+                                return Ok(Done::NoText);
+                            }
+                            clipboard
+                                .write(id, || output::copy_text(text))
+                                .map(|_| Done::Copied)
                         }
-                        output::copy_text(text).map(|_| Done::Copied)
-                    }
-                    _ => output::copy_image(image).map(|_| Done::Copied),
-                })
+                        (Action::Copy, Some(id)) => clipboard
+                            .write(id, || output::copy_image(image))
+                            .map(|_| Done::Copied),
+                        _ => unreachable!("only save, copy and OCR export an image"),
+                    })
             });
             let failed = |e| Done::Message(format!("{}: {e}", t("Lỗi", "Error")));
-            let _ = proxy.send_event(Event::Finished(done.unwrap_or_else(failed)));
+            let _ = proxy.send_event(Event::Finished(ticket, done.unwrap_or_else(failed)));
             platform::release_free_memory();
         });
     }
@@ -798,6 +877,7 @@ fn tray_icon(rgba: Vec<u8>) -> Result<Icon, String> {
 }
 
 impl ApplicationHandler<Event> for App {
+    #[cfg(feature = "tools")]
     fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
         // Tray icons may only be created once the event loop is running.
         if cause == StartCause::Init && self.bench > 0 {
@@ -832,7 +912,6 @@ impl ApplicationHandler<Event> for App {
                 command,
                 started,
             } => {
-                self.capturing = false;
                 if let Err(e) = shots.and_then(|s| self.open(event_loop, s, command, started)) {
                     self.close_panes();
                     self.notice(format!(
@@ -842,10 +921,11 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             Event::NoImage => {
-                self.capturing = false;
+                self.state = CaptureState::Idle;
                 self.flash(TrayImage::Nothing);
             }
-            Event::Finished(done) => match done {
+            Event::Finished(Some(id), _) if !self.clipboard.current(id) => {}
+            Event::Finished(_, done) => match done {
                 Done::Copied => self.flash(TrayImage::Copied),
                 Done::Saved => self.flash(TrayImage::Saved),
                 Done::NoText => self.flash(TrayImage::Nothing),
@@ -861,7 +941,7 @@ impl ApplicationHandler<Event> for App {
             return self.settings_event(&event);
         }
         let of_window = |p: &Pane| p.is_open() && p.window.id() == id;
-        if self.fading_since.is_some() {
+        if self.state.fading() {
             return;
         }
         let Some(mut i) = self.panes.iter().position(of_window) else {
@@ -870,7 +950,7 @@ impl ApplicationHandler<Event> for App {
         match event {
             WindowEvent::RedrawRequested => return self.draw(i),
             // Until a selection starts, the keyboard follows the pointer across displays.
-            WindowEvent::CursorEntered { .. } if self.reveal.is_none() => {
+            WindowEvent::CursorEntered { .. } if !self.state.opening() => {
                 let undecided = self.panes.iter().filter(|p| p.is_open());
                 if undecided.clone().count() > 1 && undecided.clone().all(Pane::is_waiting) {
                     self.panes[i].take_focus();
@@ -896,7 +976,7 @@ impl ApplicationHandler<Event> for App {
         }
         self.panes[i].on_event(&event);
         // Keys act now rather than with the next redraw.
-        if matches!(event, WindowEvent::KeyboardInput { .. }) && self.reveal.is_none() {
+        if matches!(event, WindowEvent::KeyboardInput { .. }) && !self.state.opening() {
             self.draw(i);
         }
     }
@@ -905,10 +985,10 @@ impl ApplicationHandler<Event> for App {
         let now = Instant::now();
         self.fade(now);
         for i in 0..self.panes.len() {
-            if self.fading_since.is_none() && self.panes[i].repaint_at.is_some_and(|t| t <= now) {
+            if !self.state.fading() && self.panes[i].repaint_at.is_some_and(|t| t <= now) {
                 self.panes[i].repaint_at = None;
                 // A hidden first frame gets no redraw events, so draw it directly.
-                if self.reveal.is_some() {
+                if self.state.opening() {
                     self.draw(i);
                 } else {
                     self.panes[i].window.request_redraw();
@@ -918,7 +998,7 @@ impl ApplicationHandler<Event> for App {
         if self.refocus_at.is_some_and(|t| t <= now) {
             self.refocus_at = None;
             let mut open = self.panes.iter().filter(|p| p.is_open());
-            if self.is_open() && !open.any(|p| p.window.has_focus()) {
+            if self.state == CaptureState::Editing && !open.any(|p| p.window.has_focus()) {
                 self.focus_pane_under_cursor();
             }
         }
@@ -934,6 +1014,7 @@ impl ApplicationHandler<Event> for App {
         if self.tray_frame_at.is_some_and(|t| t <= now) {
             self.draw_tray(now);
         }
+        #[cfg(feature = "tools")]
         if self.bench_close.is_some_and(|t| t <= now) {
             self.bench_close = None;
             for pane in self.panes.iter().filter(|p| p.is_open()) {
@@ -952,9 +1033,9 @@ impl ApplicationHandler<Event> for App {
             }
         }
         let settings_repaint = self.settings_window.as_ref().and_then(|w| w.repaint_at);
-        let pane_repaint = match self.fading_since {
-            Some(_) => Some(now + Duration::from_millis(8)),
-            None => self.panes.iter().filter_map(|p| p.repaint_at).min(),
+        let pane_repaint = match self.state {
+            CaptureState::Fading(_) => Some(now + Duration::from_millis(8)),
+            _ => self.panes.iter().filter_map(|p| p.repaint_at).min(),
         };
         let next = [
             pane_repaint,
@@ -962,6 +1043,7 @@ impl ApplicationHandler<Event> for App {
             settings_repaint,
             self.notice_until,
             self.tray_frame_at,
+            #[cfg(feature = "tools")]
             self.bench_close,
         ]
         .into_iter()
