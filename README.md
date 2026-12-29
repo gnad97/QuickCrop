@@ -111,3 +111,17 @@ chưa tính mã hóa PNG. Nếu chưa có quyền Ghi màn hình, lệnh chỉ �
 
 Sau khi build bản compact, chạy `./scripts/test-linux-x11.sh`. Cần Xvfb, xauth, dbus-run-session, xclip và xdotool.
 Script tạo màn hình ảo, clipboard và thư mục tạm để kiểm tra phím chụp vùng, Tab lấy mã HEX, Ctrl+C chép ảnh và Ctrl+S lưu PNG.
+
+## Phát hành và tự cập nhật
+
+Nhánh phát hành là `master`. Mỗi lần push lên nhánh này, GitHub Actions chạy kiểm thử và build bản compact cho macOS Universal (Apple Silicon và Intel), Windows x64, Linux X11 x64 và ARM64. Chỉ khi đủ bốn gói, CI mới ký, tạo tag và đăng [GitHub Release](https://github.com/gnad97/QuickCrop/releases/latest). Bản đầu là `v0.1.0`. Mỗi lần phát hành tiếp theo tăng số cuối của tag lớn nhất. Tăng `package.version` trong Cargo.toml nếu muốn đặt mốc phiên bản cao hơn. Có thể chạy thủ công **Actions → Desktop release → Run workflow** trên `master`.
+
+- macOS dùng file ZIP. Giải nén và chuyển QuickCrop.app vào thư mục có quyền ghi như `~/Applications`. Bản CI ký ad hoc, chưa notarize bằng Apple Developer ID. macOS có thể yêu cầu cấp lại quyền chụp màn hình sau cập nhật.
+- Windows dùng tệp EXE trong thư mục có quyền ghi. Bản thử chưa ký Authenticode.
+- Linux tải đúng tệp theo kiến trúc, đổi tên thành `quickcrop` và chạy `chmod +x quickcrop` trước lần mở đầu tiên.
+
+Bản phát hành kiểm tra sau khi mở 15 giây và mỗi 24 giờ. Có thể chọn **Kiểm tra cập nhật** trên menu khay hệ thống. Repo riêng tư cần [GitHub CLI](https://cli.github.com/) đã đăng nhập bằng `gh auth login` với quyền đọc repo. App không chứa token. Nếu thiếu quyền hoặc đang offline, có thể tiếp tục dùng bản hiện tại.
+
+QuickCrop chỉ cài phiên bản cao hơn có chữ ký Ed25519 hợp lệ cho đúng tag, tên gói và nội dung. Mở lại app để chạy phiên bản vừa cài. Build phát triển không tự cập nhật. Dùng `quickcrop --version` để xem phiên bản. Để kiểm tra gói mới nhất trên máy phát triển mà không cài, chạy `cargo test --locked verify_latest_without_installing -- --ignored`.
+
+Khóa riêng PEM nằm trong GitHub Actions Secret `QUICKCROP_SIGNING_KEY`. Khóa công khai tương ứng nằm trong `packaging/update-key.bin`. Nếu thay khóa mà không có bước chuyển tiếp, các bản đã cài phải được nâng cấp thủ công. Chỉ cho phép người tin cậy sửa workflow và push lên nhánh phát hành.

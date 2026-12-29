@@ -42,6 +42,8 @@ enum Event {
     Finished(Option<u64>, Done),
     /// The clipboard held something that is not a readable image.
     NoImage,
+    CheckUpdate,
+    Updated(bool, Result<Option<String>, String>),
     OpenFolder,
     OpenSettings,
     FolderChosen(PathBuf),
@@ -103,6 +105,9 @@ pub struct App {
     ocr_warming: Arc<AtomicBool>,
     asked_permission: bool,
     notice_until: Option<Instant>,
+    check_at: Option<Instant>,
+    checking: bool,
+    installed: Option<String>,
     tray: Option<TrayIcon>,
     tray_image: Option<Animation>,
     tray_frame_at: Option<Instant>,
@@ -158,6 +163,9 @@ pub fn run(bench: u32, open_settings: bool) -> Result<(), String> {
         ocr_warming: Arc::default(),
         asked_permission: false,
         notice_until: None,
+        check_at: crate::update::RELEASE.map(|_| Instant::now() + Duration::from_secs(15)),
+        checking: false,
+        installed: None,
         tray: None,
         tray_image: None,
         tray_frame_at: None,
@@ -265,6 +273,7 @@ impl App {
                 (Some(command), _) => Event::Run(command),
                 (None, "folder") => Event::OpenFolder,
                 (None, "settings") => Event::OpenSettings,
+                (None, "update") => Event::CheckUpdate,
                 _ => Event::Quit,
             };
             let _ = proxy.send_event(event);
@@ -307,6 +316,17 @@ impl App {
         separate()?;
         add("folder", t("Mở thư mục lưu ảnh", "Open save folder"))?;
         add("settings", t("Cài đặt…", "Settings…"))?;
+        if crate::update::RELEASE.is_some() {
+            let label = match &self.installed {
+                Some(v) => format!("{} v{v}", t("Mở lại để dùng", "Reopen to use")),
+                None => format!(
+                    "{} · v{}",
+                    t("Kiểm tra cập nhật", "Check for updates"),
+                    crate::update::VERSION
+                ),
+            };
+            add("update", &label)?;
+        }
         separate()?;
         add("quit", t("Thoát QuickCrop", "Quit QuickCrop"))?;
         Ok(menu)
@@ -514,6 +534,19 @@ impl App {
                 }
             }
         }
+    }
+
+    fn check_update(&mut self, manual: bool) {
+        if self.checking || self.installed.is_some() || crate::update::RELEASE.is_none() {
+            return;
+        }
+        self.checking = true;
+        self.check_at = None;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = crate::update::install_newer();
+            let _ = proxy.send_event(Event::Updated(manual, result));
+        });
     }
 
     /// Show a message next to the menu bar icon for a few seconds.
@@ -927,6 +960,35 @@ impl ApplicationHandler<Event> for App {
                     self.capture(command);
                 }
             }
+            Event::CheckUpdate => {
+                if self.installed.is_some() {
+                    self.notice(t("Thoát và mở lại QuickCrop", "Quit and reopen QuickCrop").into());
+                } else {
+                    self.check_update(true);
+                }
+            }
+            Event::Updated(manual, result) => {
+                self.checking = false;
+                self.check_at = Some(Instant::now() + Duration::from_secs(24 * 3600));
+                match result {
+                    Ok(Some(version)) => {
+                        self.check_at = None;
+                        self.installed = Some(version.clone());
+                        if let (Some(tray), Ok(menu)) = (&self.tray, self.menu()) {
+                            tray.set_menu(Some(Box::new(menu)));
+                        }
+                        self.notice(format!(
+                            "{} v{version}",
+                            t("Mở lại để dùng", "Reopen to use")
+                        ));
+                    }
+                    Ok(None) if manual => {
+                        self.notice(t("Đang dùng bản mới nhất", "Already up to date").into())
+                    }
+                    Err(message) if manual => self.notice(message),
+                    _ => {}
+                }
+            }
             Event::OpenSettings => self.open_settings(event_loop),
             Event::FolderChosen(folder) => {
                 self.settings.folder = Some(folder);
@@ -1010,6 +1072,9 @@ impl ApplicationHandler<Event> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         self.fade(now);
+        if self.check_at.is_some_and(|t| t <= now) {
+            self.check_update(false);
+        }
         for i in 0..self.panes.len() {
             if !self.state.fading() && self.panes[i].repaint_at.is_some_and(|t| t <= now) {
                 self.panes[i].repaint_at = None;
@@ -1065,6 +1130,7 @@ impl ApplicationHandler<Event> for App {
         };
         let next = [
             pane_repaint,
+            self.check_at,
             self.refocus_at,
             settings_repaint,
             self.notice_until,

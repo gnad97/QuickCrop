@@ -1,0 +1,130 @@
+name: Desktop release
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: quickcrop-release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: next
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, tomllib
+          base = tomllib.load(open('Cargo.toml','rb'))['package']['version']
+          tags = subprocess.check_output(['git','tag','-l','v*'],text=True).splitlines()
+          versions = [tuple(map(int, tag[1:].split('.'))) for tag in tags if re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag)]
+          major,minor,patch = max(versions, default=(0,0,0))
+          version = max(tuple(map(int,base.split('.'))), (major,minor,patch+1))
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+              print('version=' + '.'.join(map(str,version)),file=f)
+          PY
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            asset: QuickCrop-macos-universal.zip
+          - os: windows-2025
+            asset: QuickCrop-windows-x86_64.exe
+          - os: ubuntu-24.04
+            asset: QuickCrop-linux-x86_64
+          - os: ubuntu-24.04-arm
+            asset: QuickCrop-linux-aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      QUICKCROP_VERSION: ${{ needs.version.outputs.version }}
+      ASSET: ${{ matrix.asset }}
+      CARGO_INCREMENTAL: 0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers libxkbcommon-x11-0 xvfb xauth xdotool xclip dbus-x11
+      - name: Test
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            cargo test --locked
+          else
+            cargo test --locked -- --skip gpu::tests
+          fi
+      - name: Package
+        run: |
+          mkdir -p dist
+          case "$RUNNER_OS" in
+            macOS)
+              rustup target add x86_64-apple-darwin aarch64-apple-darwin
+              QUICKCROP_UNIVERSAL=1 ./scripts/bundle-macos.sh
+              ditto -c -k --keepParent dist/QuickCrop.app "dist/$ASSET"
+              ;;
+            Windows)
+              cargo build --locked --profile compact --no-default-features
+              cp target/compact/quickcrop.exe "dist/$ASSET"
+              ;;
+            Linux)
+              cargo build --locked --profile compact --no-default-features
+              ./scripts/test-linux-x11.sh
+              cp target/compact/quickcrop "dist/$ASSET"
+              ;;
+          esac
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: v${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          path: release
+          merge-multiple: true
+      - name: Sign update packages
+        env:
+          QUICKCROP_SIGNING_KEY: ${{ secrets.QUICKCROP_SIGNING_KEY }}
+        run: ./scripts/sign-release.sh "$TAG" release
+      - name: Publish complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/master" --jq .commit.sha)" = "$GITHUB_SHA"
+          gh release create "$TAG" release/* --target "$GITHUB_SHA" --title "QuickCrop $TAG" --generate-notes --latest

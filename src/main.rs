@@ -12,6 +12,7 @@ mod settings;
 mod settings_ui;
 mod settings_window;
 mod tray_icons;
+mod update;
 #[cfg(target_os = "macos")]
 mod warmup;
 
@@ -27,6 +28,10 @@ fn main() {
         #[cfg(not(feature = "tools"))]
         ["--demo" | "--bench" | "--bench-pipeline", ..] => {
             Err("Build with --features tools to use this command".into())
+        }
+        ["--version" | "-V"] => {
+            println!("QuickCrop {}", update::VERSION);
+            Ok(())
         }
         ["--ocr", input] => ocr(input),
         #[cfg(target_os = "macos")]

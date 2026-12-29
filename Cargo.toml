@@ -17,6 +17,8 @@ global-hotkey = "0.11"
 image = { version = "0.25", default-features = false, features = ["png"] }
 pollster = "1.0.3"
 tray-icon = { version = "0.29", default-features = false }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] }
+tempfile = "3.27"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 egui-wgpu = { version = "0.38.1", default-features = false, features = ["macos-window-resize-jitter-fix"] }
@@ -32,6 +34,7 @@ objc2-image-io = { version = "0.3.2", default-features = false, features = ["std
 objc2-vision = "0.3.2"
 objc2-quartz-core = "0.3.2"
 objc2-service-management = "0.3.2"
+libc = "0.2"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 egui-wgpu = { version = "0.38.1", default-features = false }
@@ -50,6 +53,9 @@ wgpu = { version = "30", default-features = false, features = ["vulkan"] }
 egui-winit = { version = "0.38.1", default-features = false, features = ["x11"] }
 tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
 x11rb = { version = "0.13.2", features = ["randr"] }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+self-replace = "1"
 
 [profile.release]
 opt-level = 3
