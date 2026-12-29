@@ -2,6 +2,8 @@
 
 [User guide](guide-en.md) · [Tiếng Việt](shortcuts.md)
 
+On Wayland your desktop assigns the shortcuts. If none are assigned, open QuickCrop and click **Run** next to an action.
+
 ## Default shortcuts
 
 | Action | macOS | Windows and Linux |

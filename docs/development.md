@@ -2,9 +2,9 @@
 
 ## Dùng bản thử Windows và Linux
 
-Trên Windows, mở tệp `.exe` trực tiếp. Nếu cần OCR, cài tính năng nhận dạng ký tự cho ngôn ngữ muốn dùng trong cài đặt ngôn ngữ của Windows.
+Trên Windows, mở `QuickCrop-windows.exe`. Nếu cần OCR, cài tính năng nhận dạng ký tự cho ngôn ngữ muốn dùng trong cài đặt ngôn ngữ của Windows.
 
-Trên Linux, giải nén gói rồi chạy `./$(uname -m)/quickcrop`. Máy cần driver Vulkan của GPU, X11 và phông chữ hệ thống.
+Trên Linux, giải nén gói rồi chạy **Install QuickCrop**. Máy cần driver Vulkan của GPU, X11 hoặc Wayland và phông chữ hệ thống. Trên Wayland, cài xdg-desktop-portal cùng bộ tích hợp cho desktop đang dùng.
 Ví dụ cài các thư viện và công cụ phụ trợ trên Debian hoặc Ubuntu bằng lệnh sau.
 
 ```sh
@@ -61,16 +61,20 @@ chưa tính mã hóa PNG. Nếu chưa có quyền Ghi màn hình, lệnh chỉ �
 Sau khi build bản compact, chạy `./scripts/test-linux-x11.sh`. Cần Xvfb, xauth, dbus-run-session, xclip và xdotool.
 Script tạo màn hình ảo, clipboard và thư mục tạm để kiểm tra phím chụp vùng, Tab lấy mã HEX, Ctrl+C chép ảnh và Ctrl+S lưu PNG.
 
+### Kiểm thử Linux Wayland
+
+Chạy `./scripts/test-linux-wayland.sh` sau khi cài Weston, python3-dbus, python3-gi và các gói kiểm thử X11 ở trên. QuickCrop kết nối trực tiếp với Weston, không có DISPLAY. Dịch vụ D-Bus thử nghiệm phát sự kiện phím tắt và trả một ảnh PNG để kiểm tra chọn vùng và lưu ảnh. Kiểm tra thêm hộp thoại cấp quyền trên desktop thật khi phát hành.
+
 ## Phát hành và tự cập nhật
 
-Nhánh phát hành là `master`. Mỗi lần push lên nhánh này, GitHub Actions chạy kiểm thử và build bản compact cho macOS Universal (Apple Silicon và Intel), Windows x64, Linux X11 x64 và ARM64. CI gộp hai kiến trúc Linux vào một tệp tar.gz rồi ký ba gói, tạo tag và đăng [GitHub Release](https://github.com/gnad97/QuickCrop/releases). Bản đầu là `v0.0.1`. Mỗi lần phát hành tiếp theo tăng số cuối của tag lớn nhất. Tăng `package.version` trong Cargo.toml nếu muốn đặt mốc phiên bản cao hơn. Có thể chạy thủ công **Actions → Desktop release → Run workflow** trên `master`.
+Nhánh phát hành là `master`. Mỗi lần push lên nhánh này, GitHub Actions chạy kiểm thử và build bản compact cho macOS Universal (Apple Silicon và Intel), Windows x64 và ARM64, Linux X11 và Wayland cho x64 và ARM64. CI gộp hai kiến trúc Linux vào một tệp tar.gz rồi ký ba gói, tạo tag và đăng [GitHub Release](https://github.com/gnad97/QuickCrop/releases). Bản đầu là `v0.0.1`. Mỗi lần phát hành tiếp theo tăng số cuối của tag lớn nhất. Tăng `package.version` trong Cargo.toml nếu muốn đặt mốc phiên bản cao hơn. Dùng **Actions → Desktop release → Run workflow** để chỉ kiểm thử và đóng gói. Bật **Publish** trên `master` khi muốn phát hành thủ công. CI kiểm tra gói trên cả sáu kiến trúc trước khi ký.
 
 - macOS dùng file ZIP. Giải nén và chuyển QuickCrop.app vào thư mục có quyền ghi như `~/Applications`. Bản CI ký ad hoc, chưa notarize bằng Apple Developer ID. macOS có thể yêu cầu cấp lại quyền chụp màn hình sau cập nhật.
-- Windows dùng tệp EXE trong thư mục có quyền ghi. Bản thử chưa ký Authenticode.
-- Linux dùng `QuickCrop-linux.tar.gz`. Chạy `./x86_64/quickcrop` trên máy x64 hoặc `./aarch64/quickcrop` trên ARM64.
+- Windows dùng bộ cài NSIS `QuickCrop-windows.exe`. Bộ cài chọn kiến trúc bằng IsWow64Process2 rồi cài vào thư mục Programs của người dùng. Bản thử chưa ký Authenticode.
+- Linux dùng `QuickCrop-linux.tar.gz`. Chạy **Install QuickCrop** để cài vào thư mục dữ liệu XDG của người dùng.
 
-QuickCrop chỉ kiểm tra và cài bản mới khi bạn chọn **Auto Update** trên menu khay hệ thống. Không có lịch kiểm tra khi mở app hoặc theo ngày. Trình cập nhật hiện sử dụng [GitHub CLI](https://cli.github.com/) đã đăng nhập. App không chứa token. Nếu thiếu quyền hoặc đang offline, có thể tiếp tục dùng bản hiện tại.
+QuickCrop chỉ kiểm tra và cài bản mới khi bạn chọn **Auto Update** trên menu khay hệ thống hoặc **Kiểm tra và cập nhật** trong Giới thiệu. Không có lịch kiểm tra khi mở app hoặc theo ngày. Ứng dụng truy vấn GitHub Releases công khai bằng HTTPS. Không cần tài khoản hay token. Nếu thiếu quyền hoặc đang offline, có thể tiếp tục dùng bản hiện tại.
 
-QuickCrop chỉ cài phiên bản cao hơn có chữ ký Ed25519 hợp lệ cho đúng tag, tên gói và nội dung. Chữ ký nằm trong phần ghi chú ẩn của bản phát hành. Mở lại app để chạy phiên bản vừa cài. Build phát triển không tự cập nhật. Dùng `quickcrop --version` để xem phiên bản. Để kiểm tra gói mới nhất trên máy phát triển mà không cài, chạy `cargo test --locked verify_latest_without_installing -- --ignored`.
+QuickCrop chỉ cài phiên bản cao hơn có chữ ký Ed25519 hợp lệ cho đúng tag, tên gói và nội dung. Chữ ký nằm trong phần ghi chú ẩn của bản phát hành. Ứng dụng đợi thao tác chụp và xuất ảnh kết thúc rồi tự mở lại. Build phát triển không tự cập nhật. Dùng `quickcrop --version` để xem phiên bản. Để kiểm tra gói mới nhất trên máy phát triển mà không cài, chạy `cargo test --locked verify_latest_without_installing -- --ignored`.
 
 Khóa riêng PEM nằm trong GitHub Actions Secret `QUICKCROP_SIGNING_KEY`. Khóa công khai tương ứng nằm trong `packaging/update-key.bin`. Nếu thay khóa mà không có bước chuyển tiếp, các bản đã cài phải được nâng cấp thủ công. Chỉ cho phép người tin cậy sửa workflow và push lên nhánh phát hành.

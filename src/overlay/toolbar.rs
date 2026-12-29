@@ -250,7 +250,7 @@ fn icon_button(
     };
     let (r, response) = ui.allocate_exact_size(vec2(28.0, 28.0), sense);
     let fill = match (active, response.hovered() && enabled) {
-        (true, _) => ACCENT,
+        (true, _) => Color32::from_gray(101),
         (_, true) => Color32::from_gray(70),
         _ => Color32::TRANSPARENT,
     };

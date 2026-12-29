@@ -148,16 +148,18 @@ pub fn give_focus_to(app: &UserApp) {
     }
 }
 
-pub fn open(target: &str) {
+pub fn open(target: &str) -> bool {
     unsafe {
-        let _ = ShellExecuteW(
+        ShellExecuteW(
             None,
             w!("open"),
             &HSTRING::from(target),
             None,
             None,
             SW_SHOWNORMAL,
-        );
+        )
+        .0 as isize
+            > 32
     }
 }
 pub fn open_keyboard_settings() {
@@ -273,4 +275,31 @@ pub fn recognize_text(png: &[u8]) -> Result<String, String> {
         Ok(lines.join("\n"))
     }
     recognize(png).map_err(|e| format!("Windows OCR: {e}"))
+}
+
+/// A second launch wakes the existing instance in this desktop session.
+pub fn forward_reopen(reopen: impl Fn() + Send + 'static) -> Result<bool, String> {
+    use windows::Win32::{
+        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0},
+        System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject},
+    };
+    // SAFETY: The auto-reset event is owned by either this branch or the waiting thread.
+    unsafe {
+        let event = CreateEventW(None, false, false, w!("Local\\QuickCrop.Reopen"))
+            .map_err(|e| e.to_string())?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let sent = SetEvent(event);
+            let _ = CloseHandle(event);
+            return sent.map(|_| true).map_err(|e| e.to_string());
+        }
+        let raw = event.0 as usize;
+        std::thread::spawn(move || {
+            let event = HANDLE(raw as _);
+            while WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0 {
+                reopen();
+            }
+            let _ = CloseHandle(event);
+        });
+    }
+    Ok(false)
 }

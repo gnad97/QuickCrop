@@ -52,8 +52,7 @@ pub trait Store {
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Settings {
-    pub lang: Lang,
-    pub hide_icon: bool,
+    pub lang: Option<Lang>,
     /// In the order of `Command::ALL`.
     shortcuts: [Option<HotKey>; 4],
     /// Where screenshots are saved; the desktop unless chosen otherwise.
@@ -82,8 +81,7 @@ impl Default for Settings {
             ]
         };
         Self {
-            lang: Lang::Vi,
-            hide_icon: false,
+            lang: None,
             shortcuts,
             folder: None,
         }
@@ -92,13 +90,15 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(store: &dyn Store) -> Self {
+        let lang = match store.get("language").as_deref() {
+            Some("en") => Some(Lang::En),
+            Some("vi") => Some(Lang::Vi),
+            _ => None,
+        };
         let mut settings = Self {
-            hide_icon: store.get("hideIcon").as_deref() == Some("1"),
+            lang,
             ..Self::default()
         };
-        if store.get("language").as_deref() == Some("en") {
-            settings.lang = Lang::En;
-        }
         for (i, command) in Command::ALL.into_iter().enumerate() {
             if let Some(text) = store.get(&format!("shortcut.{}", command.id())) {
                 // An empty value means the user removed the shortcut.
@@ -111,8 +111,13 @@ impl Settings {
 
     pub fn save(&self, store: &mut dyn Store) {
         let defaults = Self::default();
-        store.set("hideIcon", self.hide_icon.then_some("1"));
-        store.set("language", (self.lang == Lang::En).then_some("en"));
+        store.set(
+            "language",
+            self.lang.map(|lang| match lang {
+                Lang::Vi => "vi",
+                Lang::En => "en",
+            }),
+        );
         for (i, command) in Command::ALL.into_iter().enumerate() {
             let text = self.shortcuts[i].map(|k| k.to_string()).unwrap_or_default();
             let changed = self.shortcuts[i] != defaults.shortcuts[i];
@@ -278,6 +283,20 @@ mod tests {
     }
 
     #[test]
+    fn explicit_languages_and_automatic_are_distinct() {
+        let mut store = Memory::default();
+        for lang in [None, Some(Lang::Vi), Some(Lang::En), None] {
+            Settings {
+                lang,
+                ..Default::default()
+            }
+            .save(&mut store);
+            assert_eq!(Settings::load(&store).lang, lang);
+        }
+        assert!(!store.0.contains_key("language"));
+    }
+
+    #[test]
     fn settings_survive_a_restart() {
         let mut store = Memory::default();
         Settings::default().save(&mut store);
@@ -285,8 +304,7 @@ mod tests {
         assert_eq!(Settings::load(&store), Settings::default());
 
         let mut s = Settings {
-            lang: Lang::En,
-            hide_icon: true,
+            lang: Some(Lang::En),
             folder: Some("/tmp/x y".into()),
             ..Default::default()
         };

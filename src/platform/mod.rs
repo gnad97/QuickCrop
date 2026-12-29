@@ -24,3 +24,8 @@ pub struct Frame {
     pub height: u32,
     pub bgra: Vec<u8>,
 }
+
+#[cfg(not(target_os = "linux"))]
+pub fn is_wayland() -> bool {
+    false
+}

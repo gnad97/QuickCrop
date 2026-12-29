@@ -32,3 +32,9 @@ Trên Mac, nếu thấy **Cấp quyền…**, bấm vào đó rồi kéo hàng *
 - **Ẩn biểu tượng** — mở lại QuickCrop để hiện biểu tượng và cài đặt.
 
 [Quay lại QuickCrop](../README.md) · [Báo lỗi](https://github.com/gnad97/QuickCrop/issues/new?template=bug.md)
+
+## Cập nhật QuickCrop
+
+Mở **Giới thiệu → Kiểm tra và cập nhật**. Nếu đang sửa ảnh, bạn cứ hoàn tất thao tác. QuickCrop tự mở lại khi cài xong. Bạn cũng có thể chọn **Auto Update** trên menu ứng dụng.
+
+Trên Linux, nếu chưa có công cụ nhận dạng chữ, mở **Chung → Cài OCR** rồi xác nhận yêu cầu cài gói của hệ thống.

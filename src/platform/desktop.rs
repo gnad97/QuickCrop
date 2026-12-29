@@ -26,6 +26,10 @@ impl Monitor {
 }
 
 pub fn displays() -> Vec<u32> {
+    // A portal provides one composite image, independent of physical outputs.
+    if super::is_wayland() {
+        return vec![0];
+    }
     monitors().into_iter().map(|m| m.id).collect()
 }
 
@@ -46,6 +50,9 @@ pub fn main_display() -> Option<u32> {
 }
 
 pub fn display_under_cursor() -> Option<u32> {
+    if super::is_wayland() {
+        return Some(0);
+    }
     let p = cursor()?;
     monitors().into_iter().find(|m| m.contains(p)).map(|m| m.id)
 }
@@ -119,12 +126,8 @@ pub fn set_opacity(window: &Window, opacity: f32) {
     }
 }
 pub fn has_capture_permission() -> bool {
-    true
+    !super::is_wayland()
 }
-pub fn request_capture_permission() -> bool {
-    true
-}
-pub fn open_permission_settings() {}
 pub fn hide_app() {}
 pub fn show_changes_now() {}
 pub fn show_crosshair() {}

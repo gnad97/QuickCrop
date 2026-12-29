@@ -21,12 +21,12 @@ pub use selection::span;
 use crate::annotate::{self, Blurred, Document, Kind, Shape, TextBlock, Xform};
 use crate::lang::t;
 
-const ACCENT: Color32 = Color32::from_rgb(0, 122, 255);
+const ACCENT: Color32 = Color32::from_gray(242);
 const COLORS: [Color32; 6] = [
     Color32::from_rgb(255, 59, 48),
     Color32::from_rgb(255, 204, 0),
     Color32::from_rgb(52, 199, 89),
-    ACCENT,
+    Color32::from_rgb(0, 122, 255),
     Color32::WHITE,
     Color32::from_gray(20),
 ];
@@ -301,7 +301,7 @@ impl Overlay {
             painter.rect_stroke(
                 xf.rect(r),
                 0.0,
-                Stroke::new(1.5, ACCENT),
+                Stroke::new(1.0, Color32::WHITE),
                 StrokeKind::Outside,
             );
             if self.editing {
@@ -313,14 +313,14 @@ impl Overlay {
             }
             size_label(&painter, screen, xf.rect(r), r.size(), rgb, self.toolbar);
         }
-        if !self.editing {
+        if !self.editing && self.selection.is_none() {
             self.hint(&painter, screen);
         }
         if self.editing
             && let Some(sel) = self.selection
         {
             for (_, _, p) in handles(xf.rect(sel)) {
-                square(&painter, p, Color32::WHITE, ACCENT);
+                square(&painter, p, Color32::WHITE, Color32::from_black_alpha(135));
             }
             self.draw_grips(&painter, xf);
             if let (Some(ruler), Some(pixels)) = (&mut self.ruler, &self.pixels) {
@@ -448,7 +448,7 @@ fn square(painter: &Painter, center: Pos2, fill: Color32, border: Color32) {
 fn dim_around(painter: &Painter, screen: Rect, hole: Option<Rect>) {
     // Darker once there is a region to stand out from. Without one the shade never
     // changes, so a display that is not used does not flicker.
-    let shade = Color32::from_black_alpha(if hole.is_some() { 145 } else { 90 });
+    let shade = Color32::from_black_alpha(if hole.is_some() { 88 } else { 55 });
     let Some(h) = hole.map(|h| h.intersect(screen)) else {
         painter.rect_filled(screen, 0.0, shade);
         return;

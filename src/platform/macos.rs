@@ -16,7 +16,7 @@ use objc2_core_foundation::{CFNumber, CFString, CFType, CGPoint, CGRect, CGSize}
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGDataProvider, CGDisplayCopyDisplayMode,
     CGDisplayMode, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGPreflightScreenCaptureAccess,
-    CGRequestScreenCaptureAccess, kCGColorSpaceSRGB,
+    kCGColorSpaceSRGB,
 };
 use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSError, NSNumber, NSString, NSURL, NSUserDefaults,
@@ -39,9 +39,8 @@ pub fn has_capture_permission() -> bool {
     CGPreflightScreenCaptureAccess()
 }
 
-pub fn request_capture_permission() -> bool {
-    CGRequestScreenCaptureAccess()
-}
+mod permission;
+pub use permission::PermissionGuide;
 
 /// The displays ScreenCaptureKit can see. Slow to query, so callers keep it around.
 pub struct Displays(Retained<SCShareableContent>);
@@ -291,17 +290,20 @@ pub fn remove_surface_layers(window: &Window) {
     }
 }
 
-pub fn open_permission_settings() {
+fn open_permission_settings() {
     open("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
 }
 
-pub fn open(target: &str) {
-    if let Err(e) = std::process::Command::new("/usr/bin/open")
-        .arg(target)
-        .spawn()
-    {
-        eprintln!("could not open {target}: {e}");
-    }
+pub fn open(target: &str) -> bool {
+    let value = NSString::from_str(target);
+    let url = if std::path::Path::new(target).is_absolute() {
+        NSURL::fileURLWithPath(&value)
+    } else if let Some(url) = NSURL::URLWithString(&value) {
+        url
+    } else {
+        return false;
+    };
+    NSWorkspace::sharedWorkspace().openURL(&url)
 }
 
 /// A small text font covering Latin (including Vietnamese), Greek and Cyrillic.
@@ -332,15 +334,58 @@ pub fn ocr_languages() -> Vec<String> {
 
 /// Recognize text in a PNG, entirely on this device.
 pub fn recognize_text(png: &[u8]) -> Result<String, String> {
-    let message = |e: Retained<NSError>| e.localizedDescription().to_string();
-    let request = text_request();
-    request.setAutomaticallyDetectsLanguage(true);
     let data = NSData::with_bytes(png);
     let handler = VNImageRequestHandler::initWithData_options(
         VNImageRequestHandler::alloc(),
         &data,
         &NSDictionary::new(),
     );
+    recognize(&handler)
+}
+
+/// Pass the cropped RGBA pixels to Vision without a PNG encode/decode round trip.
+pub fn recognize_image(image: &image::RgbaImage) -> Result<String, String> {
+    use objc2_core_foundation::CFData;
+    use objc2_core_graphics::{CGBitmapInfo, CGColorRenderingIntent};
+
+    let (w, h) = image.dimensions();
+    let data = CFData::from_bytes(image.as_raw());
+    let provider = CGDataProvider::with_cf_data(Some(&data)).ok_or("Invalid OCR buffer")?;
+    let space =
+        CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).ok_or("Missing sRGB")?;
+    // SAFETY: RgbaImage is tightly packed, with straight alpha in byte 4.
+    // The provider retains its own copy for the lifetime of the CGImage.
+    let source = unsafe {
+        CGImage::new(
+            w as usize,
+            h as usize,
+            8,
+            32,
+            w as usize * 4,
+            Some(&space),
+            CGBitmapInfo(CGImageAlphaInfo::Last.0 | CGImageByteOrderInfo::Order32Big.0),
+            Some(&provider),
+            std::ptr::null(),
+            false,
+            CGColorRenderingIntent::RenderingIntentDefault,
+        )
+    }
+    .ok_or("Invalid OCR image")?;
+    // SAFETY: source is a valid CGImage and options is empty.
+    let handler = unsafe {
+        VNImageRequestHandler::initWithCGImage_options(
+            VNImageRequestHandler::alloc(),
+            &source,
+            &NSDictionary::new(),
+        )
+    };
+    recognize(&handler)
+}
+
+fn recognize(handler: &VNImageRequestHandler) -> Result<String, String> {
+    let message = |e: Retained<NSError>| e.localizedDescription().to_string();
+    let request = text_request();
+    request.setAutomaticallyDetectsLanguage(true);
     let requests: Retained<NSArray<VNRequest>> =
         NSArray::from_retained_slice(&[Retained::into_super(Retained::into_super(
             request.clone(),
@@ -581,9 +626,83 @@ pub fn decode_image(data: ClipboardImage, max_side: usize) -> Option<Frame> {
     })
 }
 
+// Finder sends the running accessory app a 'rapp' Apple event on a second launch.
+// Winit owns the app delegate, so listen for just this event.
+pub struct ReopenHandler {
+    _target: Retained<objc2_foundation::NSObject>,
+}
+
+impl Drop for ReopenHandler {
+    fn drop(&mut self) {
+        // SAFETY: Remove the registration before releasing its target.
+        unsafe {
+            let _: () = objc2::msg_send![&*objc2_foundation::NSAppleEventManager::sharedAppleEventManager(),
+                removeEventHandlerForEventClass: u32::from_be_bytes(*b"aevt"),
+                andEventID: u32::from_be_bytes(*b"rapp")
+            ];
+        }
+    }
+}
+
+pub fn on_reopen(callback: impl Fn() + 'static) -> ReopenHandler {
+    use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+    use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager, NSObject};
+    define_class!(
+        #[unsafe(super = NSObject)]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = Box<dyn Fn()>]
+        struct QuickCropReopen;
+
+        impl QuickCropReopen {
+            #[unsafe(method(handleReopen:withReplyEvent:))]
+            fn reopen(&self, _event: &NSAppleEventDescriptor, _reply: Option<&NSAppleEventDescriptor>) {
+                (self.ivars())();
+            }
+        }
+    );
+    let mtm = MainThreadMarker::new().expect("main event loop");
+    let handler = QuickCropReopen::alloc(mtm).set_ivars(Box::new(callback));
+    // SAFETY: ReopenHandler keeps the target alive. Both descriptors arrive on the main thread.
+    unsafe {
+        let handler: Retained<QuickCropReopen> = msg_send![super(handler), init];
+        let _: () = msg_send![&*NSAppleEventManager::sharedAppleEventManager(),
+            setEventHandler: &*handler,
+            andSelector: sel!(handleReopen:withReplyEvent:),
+            forEventClass: u32::from_be_bytes(*b"aevt"),
+            andEventID: u32::from_be_bytes(*b"rapp")
+        ];
+        ReopenHandler {
+            _target: handler.into_super(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "runs real Vision OCR and can trigger first-use model compilation"]
+    fn vision_crop_matches_png() {
+        let png = include_bytes!("../../assets/ocr-warmup/vi.png");
+        let image = image::load_from_memory(png).unwrap().into_rgba8();
+        let expected = recognize_text(png).unwrap();
+        assert!(expected.contains("Hà Nội"));
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            let raw = with_pool(|| recognize_image(&image)).unwrap();
+            let crop_time = start.elapsed();
+            assert_eq!(raw, expected);
+            let start = std::time::Instant::now();
+            let encoded = crate::output::png(&image).unwrap();
+            let encode_time = start.elapsed();
+            assert_eq!(with_pool(|| recognize_text(&encoded)).unwrap(), expected);
+            eprintln!(
+                "RGBA {crop_time:?}, PNG path {:?} (encode {encode_time:?})",
+                start.elapsed()
+            );
+        }
+    }
 
     #[test]
     fn limits_decoded_pixels() {

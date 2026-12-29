@@ -30,6 +30,10 @@ use crate::tray_icons::{self, Animation, TrayImage};
 use crate::warmup;
 
 enum Event {
+    #[cfg(target_os = "linux")]
+    PortalKeys([String; 4]),
+    #[cfg(target_os = "linux")]
+    OcrInstalled(Result<(), String>),
     Run(Command),
     /// A global shortcut was pressed, by id.
     Hotkey(u32),
@@ -43,9 +47,10 @@ enum Event {
     /// The clipboard held something that is not a readable image.
     NoImage,
     CheckUpdate,
-    Updated(Result<Option<String>, String>),
+    Updated(Result<Option<PathBuf>, String>),
     OpenFolder,
     OpenSettings,
+    Reopen,
     FolderChosen(PathBuf),
     Quit,
 }
@@ -103,13 +108,22 @@ pub struct App {
     refocus_at: Option<Instant>,
     /// True while OCR models are still being prepared in the background.
     ocr_warming: Arc<AtomicBool>,
-    asked_permission: bool,
+    #[cfg(target_os = "macos")]
+    permission_guide: Option<platform::PermissionGuide>,
     notice_until: Option<Instant>,
     checking: bool,
-    installed: Option<String>,
+    restart: Option<PathBuf>,
+    exports: usize,
+    #[cfg(target_os = "linux")]
+    installing_ocr: bool,
     tray: Option<TrayIcon>,
+    icon_hidden: bool,
+    #[cfg(target_os = "macos")]
+    reopen_handler: Option<platform::ReopenHandler>,
     tray_image: Option<Animation>,
     tray_frame_at: Option<Instant>,
+    #[cfg(target_os = "linux")]
+    portal_keys: [String; 4],
     hotkeys: Option<GlobalHotKeyManager>,
     /// The shortcuts currently registered with the system.
     registered: Vec<HotKey>,
@@ -127,7 +141,7 @@ pub struct App {
 
 pub fn run(bench: u32, open_settings: bool) -> Result<(), String> {
     let settings = Settings::load(&Preferences);
-    lang::set(settings.lang);
+    lang::set(settings.lang.unwrap_or_else(lang::system));
     #[cfg(target_os = "linux")]
     platform::check_session()?;
     let mut builder = EventLoop::with_user_event();
@@ -139,6 +153,17 @@ pub fn run(bench: u32, open_settings: bool) -> Result<(), String> {
     }
     let event_loop: EventLoop<Event> = builder.build().map_err(|e| e.to_string())?;
     let proxy = event_loop.create_proxy();
+    #[cfg(not(target_os = "macos"))]
+    if bench == 0
+        && platform::forward_reopen({
+            let proxy = proxy.clone();
+            move || {
+                let _ = proxy.send_event(Event::Reopen);
+            }
+        })?
+    {
+        return Ok(());
+    }
     let gpu = Gpu::new()?;
     let max_side = gpu.max_texture_side();
     let (jobs, queue) = mpsc::channel();
@@ -160,13 +185,22 @@ pub fn run(bench: u32, open_settings: bool) -> Result<(), String> {
         ocr_warming: warmup::start(),
         #[cfg(not(target_os = "macos"))]
         ocr_warming: Arc::default(),
-        asked_permission: false,
+        #[cfg(target_os = "macos")]
+        permission_guide: None,
         notice_until: None,
         checking: false,
-        installed: None,
+        restart: None,
+        exports: 0,
+        #[cfg(target_os = "linux")]
+        installing_ocr: false,
         tray: None,
+        icon_hidden: false,
+        #[cfg(target_os = "macos")]
+        reopen_handler: None,
         tray_image: None,
         tray_frame_at: None,
+        #[cfg(target_os = "linux")]
+        portal_keys: Default::default(),
         hotkeys: None,
         registered: Vec::new(),
         settings,
@@ -178,7 +212,7 @@ pub fn run(bench: u32, open_settings: bool) -> Result<(), String> {
         #[cfg(feature = "tools")]
         bench_close: None,
     };
-    if open_settings && bench == 0 {
+    if (open_settings || platform::is_wayland()) && bench == 0 {
         let _ = app.proxy.send_event(Event::OpenSettings);
     }
     event_loop.run_app(&mut app).map_err(|e| e.to_string())
@@ -202,6 +236,32 @@ fn capture_worker(jobs: mpsc::Receiver<Job>, proxy: EventLoopProxy<Event>, max_s
         started,
     } in jobs
     {
+        #[cfg(target_os = "linux")]
+        if platform::is_wayland() {
+            let shots = platform::portal_capture(max_side).map(|frame| {
+                frame
+                    .into_iter()
+                    .map(|frame| {
+                        let width = frame.width;
+                        Shot {
+                            display: 0,
+                            image: Prepared::new(frame, width),
+                        }
+                    })
+                    .collect()
+            });
+            if proxy
+                .send_event(Event::Captured {
+                    shots,
+                    command,
+                    started,
+                })
+                .is_err()
+            {
+                return;
+            }
+            continue;
+        }
         // Without a pool, Objective-C temporaries would pile up on this thread.
         let shots = platform::with_pool(|| take_shots(&mut known, &displays, max_side));
         if proxy
@@ -252,17 +312,35 @@ fn take_shots(
 
 impl App {
     fn setup(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
-        for display in platform::displays() {
-            self.panes.push(Pane::new(event_loop, &self.gpu, display)?);
-        }
-        self.hotkeys = Some(GlobalHotKeyManager::new().map_err(|e| e.to_string())?);
-        let proxy = self.proxy.clone();
-        GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-            if e.state() == HotKeyState::Pressed {
-                let _ = proxy.send_event(Event::Hotkey(e.id()));
+        if !platform::is_wayland() {
+            for display in platform::displays() {
+                self.panes.push(Pane::new(event_loop, &self.gpu, display)?);
             }
-        }));
-
+            self.hotkeys = Some(GlobalHotKeyManager::new().map_err(|e| e.to_string())?);
+            let proxy = self.proxy.clone();
+            GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
+                if e.state() == HotKeyState::Pressed {
+                    let _ = proxy.send_event(Event::Hotkey(e.id()));
+                }
+            }));
+        }
+        #[cfg(target_os = "linux")]
+        if platform::is_wayland() {
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                let result = futures_lite::future::block_on(platform::portal_shortcuts(
+                    |cmd| {
+                        let _ = proxy.send_event(Event::Run(cmd));
+                    },
+                    |keys| {
+                        let _ = proxy.send_event(Event::PortalKeys(keys));
+                    },
+                ));
+                if let Err(err) = result {
+                    eprintln!("Global shortcuts unavailable: {err}");
+                }
+            });
+        }
         let proxy = self.proxy.clone();
         MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
             let id = e.id().as_ref();
@@ -284,14 +362,16 @@ impl App {
         let tray = tray.with_icon_templated(icon);
         #[cfg(not(target_os = "macos"))]
         let tray = tray.with_icon(icon);
-        self.tray = Some(tray.build().map_err(|e| e.to_string())?);
-        if self.settings.hide_icon
-            && let Err(error) = self.set_icon_hidden(true)
+        #[cfg(target_os = "macos")]
         {
-            self.settings.hide_icon = false;
-            self.settings.save(&mut Preferences);
-            self.notice(error);
+            self.reopen_handler = Some(platform::on_reopen({
+                let proxy = self.proxy.clone();
+                move || {
+                    let _ = proxy.send_event(Event::Reopen);
+                }
+            }));
         }
+        self.tray = Some(tray.build().map_err(|e| e.to_string())?);
         if let Some((command, _)) = self.register_hotkeys().first() {
             let text = t(
                 "Phím tắt đang bị app khác dùng",
@@ -322,11 +402,10 @@ impl App {
         add("folder", t("Mở thư mục lưu ảnh", "Open save folder"))?;
         add("settings", t("Cài đặt…", "Settings…"))?;
         if crate::update::RELEASE.is_some() {
-            let label = match &self.installed {
-                Some(v) => format!("{} v{v}", t("Mở lại để dùng", "Reopen to use")),
-                None => format!("Auto Update · v{}", crate::update::VERSION),
-            };
-            add("update", &label)?;
+            add(
+                "update",
+                &format!("Auto Update · v{}", crate::update::VERSION),
+            )?;
         }
         separate()?;
         add("quit", t("Thoát QuickCrop", "Quit QuickCrop"))?;
@@ -344,7 +423,7 @@ impl App {
             let Some(key) = self.settings.shortcut(command) else {
                 continue;
             };
-            if self.settings.hide_icon && key == settings_key() {
+            if self.icon_hidden && key == settings_key() {
                 refused.push((command, shortcut_label(key)));
                 continue;
             }
@@ -366,6 +445,14 @@ impl App {
 
     // Keep this binding active even while recording capture shortcuts.
     fn set_icon_hidden(&self, hidden: bool) -> Result<(), String> {
+        if platform::is_wayland() {
+            return self
+                .tray
+                .as_ref()
+                .ok_or("Tray unavailable")?
+                .set_visible(!hidden)
+                .map_err(|e| e.to_string());
+        }
         let (Some(manager), Some(tray)) = (&self.hotkeys, &self.tray) else {
             return Err(t("Chưa sẵn sàng", "Not ready").into());
         };
@@ -403,6 +490,13 @@ impl App {
             }
         }
         if let Some(settings) = &mut self.settings_window {
+            #[cfg(target_os = "linux")]
+            {
+                settings.ui.portal_keys = self.portal_keys.clone();
+                settings.ui.ocr_missing = !platform::has_ocr();
+                settings.ui.installing_ocr = self.installing_ocr;
+            }
+            settings.ui.icon_hidden = self.icon_hidden;
             settings.refresh();
             platform::show_window(&settings.window);
         }
@@ -431,7 +525,7 @@ impl App {
     /// Store changed settings and show them everywhere.
     fn apply_settings(&mut self) {
         self.settings.save(&mut Preferences);
-        lang::set(self.settings.lang);
+        lang::set(self.settings.lang.unwrap_or_else(lang::system));
         if let (Some(tray), Ok(menu)) = (&self.tray, self.menu()) {
             tray.set_menu(Some(Box::new(menu)));
         }
@@ -475,8 +569,36 @@ impl App {
             self.stop_recording();
         }
         match change {
+            #[cfg(target_os = "linux")]
+            Change::InstallOcr => {
+                if self.installing_ocr {
+                    return;
+                }
+                self.installing_ocr = true;
+                if let Some(w) = &mut self.settings_window {
+                    w.ui.installing_ocr = true;
+                    w.window.request_redraw();
+                }
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let _ = proxy.send_event(Event::OcrInstalled(platform::install_ocr()));
+                });
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            Change::Run(cmd) => {
+                self.close_settings();
+                return self.capture(cmd);
+            }
             Change::HideIcon(hidden) => match self.set_icon_hidden(hidden) {
-                Ok(()) => self.settings.hide_icon = hidden,
+                Ok(()) => {
+                    self.icon_hidden = hidden;
+                    if let Some(window) = &mut self.settings_window {
+                        window.ui.icon_hidden = hidden;
+                        window.window.request_redraw();
+                    }
+                    return;
+                }
                 Err(error) => {
                     if let Some(window) = &mut self.settings_window {
                         window.ui.error = Some(error);
@@ -484,9 +606,24 @@ impl App {
                     return;
                 }
             },
-            Change::ShowSupport(support) => {
+            Change::OpenLink(url) => {
+                if !platform::open(&url)
+                    && let Some(window) = &mut self.settings_window
+                {
+                    window.ui.error = Some(
+                        t(
+                            "Không mở được liên kết. Hãy kiểm tra trình duyệt mặc định.",
+                            "Could not open the link. Check your default browser.",
+                        )
+                        .into(),
+                    );
+                }
+                return;
+            }
+            Change::Update => return self.check_update(),
+            Change::ShowAbout(about) => {
                 if let Some(window) = &mut self.settings_window {
-                    window.ui.support = support;
+                    window.ui.about = about;
                 }
                 return;
             }
@@ -538,8 +675,11 @@ impl App {
                 return;
             }
             Change::AllowCapture => {
-                if !platform::request_capture_permission() {
-                    platform::open_permission_settings();
+                #[cfg(target_os = "macos")]
+                if !platform::has_capture_permission() {
+                    self.permission_guide = platform::PermissionGuide::show();
+                } else if let Some(window) = &mut self.settings_window {
+                    window.refresh();
                 }
                 return;
             }
@@ -583,15 +723,26 @@ impl App {
         }
     }
 
+    fn update_status(&mut self, text: String) {
+        if let Some(w) = &mut self.settings_window {
+            w.ui.update_status = Some(text.clone());
+            w.window.request_redraw();
+        }
+        self.notice(text);
+    }
+
     fn check_update(&mut self) {
-        if self.checking || self.installed.is_some() || crate::update::RELEASE.is_none() {
+        if self.checking || self.restart.is_some() || crate::update::RELEASE.is_none() {
             return;
         }
         self.checking = true;
-        self.notice(t("Đang kiểm tra cập nhật…", "Checking for updates…").into());
+        self.update_status(t("Đang kiểm tra cập nhật…", "Checking for updates…").into());
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let result = crate::update::install_newer();
+            // current_exe can point to a deleted file after the atomic swap.
+            let result = std::env::current_exe()
+                .map_err(|e| e.to_string())
+                .and_then(|exe| crate::update::install_newer().map(|v| v.map(|_| exe)));
             let _ = proxy.send_event(Event::Updated(result));
         });
     }
@@ -656,26 +807,25 @@ impl App {
         if self.state != CaptureState::Idle {
             return;
         }
+        #[cfg(target_os = "linux")]
+        if command == Command::Ocr && !platform::has_ocr() {
+            let _ = self.proxy.send_event(Event::OpenSettings);
+            if let Some(w) = &mut self.settings_window {
+                w.ui.about = false;
+            }
+            return;
+        }
         self.previous_app = platform::current_app();
         if command == Command::Clipboard {
             return self.load_clipboard();
         }
-        if !platform::has_capture_permission() {
-            // The system prompt only ever appears once; after that, lead to Settings.
-            if self.asked_permission {
-                platform::open_permission_settings();
-            } else {
-                platform::request_capture_permission();
+        #[cfg(target_os = "macos")]
+        {
+            if !platform::has_capture_permission() {
+                self.permission_guide = platform::PermissionGuide::show();
+                return;
             }
-            self.asked_permission = true;
-            self.notice(
-                t(
-                    "Cần cấp quyền Ghi màn hình rồi mở lại app",
-                    "Allow Screen Recording, then reopen the app",
-                )
-                .into(),
-            );
-            return;
+            self.permission_guide = None;
         }
         let displays = match command {
             // The whole screen means the one being used.
@@ -877,6 +1027,10 @@ impl App {
         for pane in self.panes.iter_mut().filter(|p| p.is_open()) {
             pane.close(&mut self.gpu);
         }
+        // Wayland unmaps a surface when its window is dropped.
+        if platform::is_wayland() {
+            self.panes.clear();
+        }
         self.state = CaptureState::Idle;
         self.carrying = None;
         self.refocus_at = None;
@@ -928,6 +1082,7 @@ impl App {
             .and_then(|p| p.export(&mut self.gpu, action));
 
         let Some(result) = result else { return };
+        self.exports += 1;
         // Normally instant; only the very first time is worth showing.
         if action == Action::Ocr && self.ocr_warming.load(Ordering::Relaxed) {
             self.show_in_tray(TrayImage::Working, None);
@@ -943,6 +1098,9 @@ impl App {
                     .and_then(|image| match (action, ticket) {
                         (Action::Save, None) => output::save(&image, &folder).map(|_| Done::Saved),
                         (Action::Ocr, Some(id)) => {
+                            #[cfg(not(windows))]
+                            let text = platform::recognize_image(&image)?;
+                            #[cfg(windows)]
                             let text = platform::recognize_text(&output::png(&image)?)?;
                             if text.is_empty() {
                                 return Ok(Done::NoText);
@@ -1000,40 +1158,52 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
+        if matches!(event, Event::Finished(..)) {
+            self.exports -= 1;
+        }
         match event {
+            #[cfg(target_os = "linux")]
+            Event::OcrInstalled(result) => {
+                self.installing_ocr = false;
+                if let Some(w) = &mut self.settings_window {
+                    w.ui.installing_ocr = false;
+                    w.ui.ocr_missing = !platform::has_ocr();
+                    w.ui.error = result.err();
+                    w.window.request_redraw();
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Event::PortalKeys(keys) => {
+                self.portal_keys = keys;
+                if let Some(w) = &mut self.settings_window {
+                    w.ui.portal_keys = self.portal_keys.clone();
+                    w.window.request_redraw();
+                }
+            }
             Event::Run(command) => self.capture(command),
             Event::Hotkey(id) => {
-                if self.settings.hide_icon && id == settings_key().id() {
+                if self.icon_hidden && id == settings_key().id() {
                     self.open_settings(event_loop);
                 } else if let Some(command) = self.settings.command_for(id) {
                     self.capture(command);
                 }
             }
-            Event::CheckUpdate => {
-                if self.installed.is_some() {
-                    self.notice(t("Thoát và mở lại QuickCrop", "Quit and reopen QuickCrop").into());
-                } else {
-                    self.check_update();
-                }
-            }
+            Event::CheckUpdate => self.check_update(),
             Event::Updated(result) => {
                 self.checking = false;
                 match result {
-                    Ok(Some(version)) => {
-                        self.installed = Some(version.clone());
-                        if let (Some(tray), Ok(menu)) = (&self.tray, self.menu()) {
-                            tray.set_menu(Some(Box::new(menu)));
-                        }
-                        self.notice(format!(
-                            "{} v{version}",
-                            t("Mở lại để dùng", "Reopen to use")
-                        ));
-                    }
+                    Ok(Some(exe)) => self.restart = Some(exe),
                     Ok(None) => {
-                        self.notice(t("Đang dùng bản mới nhất", "Already up to date").into())
+                        self.update_status(t("Đang dùng bản mới nhất", "Already up to date").into())
                     }
-                    Err(message) => self.notice(message),
+                    Err(message) => self.update_status(message),
                 }
+            }
+            Event::Reopen => {
+                if self.icon_hidden {
+                    self.change(Change::HideIcon(false));
+                }
+                self.open_settings(event_loop);
             }
             Event::OpenSettings => self.open_settings(event_loop),
             Event::FolderChosen(folder) => {
@@ -1045,6 +1215,17 @@ impl ApplicationHandler<Event> for App {
                 command,
                 started,
             } => {
+                if matches!(&shots, Ok(s) if s.is_empty()) {
+                    return self.close_panes();
+                }
+                if platform::is_wayland()
+                    && let Err(error) = &shots
+                {
+                    self.open_settings(event_loop);
+                    if let Some(win) = &mut self.settings_window {
+                        win.ui.error = Some(error.clone());
+                    }
+                }
                 if let Err(e) = shots.and_then(|s| self.open(event_loop, s, command, started)) {
                     self.close_panes();
                     self.notice(format!(
@@ -1064,7 +1245,9 @@ impl ApplicationHandler<Event> for App {
                 Done::NoText => self.flash(TrayImage::Nothing),
                 Done::Message(text) => self.notice(text),
             },
-            Event::OpenFolder => platform::open(&self.settings.save_folder().to_string_lossy()),
+            Event::OpenFolder => {
+                platform::open(&self.settings.save_folder().to_string_lossy());
+            }
             Event::Quit => event_loop.exit(),
         }
     }
@@ -1116,6 +1299,25 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Never interrupt a selection, a save or OCR to apply an update.
+        if self.state == CaptureState::Idle
+            && self.exports == 0
+            && let Some(exe) = self.restart.take()
+        {
+            match crate::update::restart(&exe) {
+                Ok(()) => {
+                    event_loop.exit();
+                    return;
+                }
+                Err(_) => self.update_status(
+                    t(
+                        "Đã cập nhật. Hãy mở lại QuickCrop.",
+                        "Updated. Please reopen QuickCrop.",
+                    )
+                    .into(),
+                ),
+            }
+        }
         let now = Instant::now();
         self.fade(now);
         for i in 0..self.panes.len() {

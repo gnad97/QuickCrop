@@ -3,6 +3,11 @@ on:
   push:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a release from master after tests pass
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -12,7 +17,6 @@ concurrency:
 
 jobs:
   version:
-    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.next.outputs.version }}
@@ -44,6 +48,8 @@ jobs:
             asset: QuickCrop-macos-universal.zip
           - os: windows-2025
             asset: QuickCrop-windows-x86_64.exe
+          - os: windows-11-arm
+            asset: QuickCrop-windows-aarch64.exe
           - os: ubuntu-24.04
             asset: QuickCrop-linux-x86_64
           - os: ubuntu-24.04-arm
@@ -69,7 +75,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers libxkbcommon-x11-0 xvfb xauth xdotool xclip dbus-x11
+          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers libxkbcommon-x11-0 xvfb xauth xdotool xclip dbus-x11 weston python3-dbus python3-gi gir1.2-glib-2.0 tesseract-ocr tesseract-ocr-vie
       - name: Test
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then
@@ -88,11 +94,17 @@ jobs:
               ;;
             Windows)
               cargo build --locked --profile compact --no-default-features
+              arch=$(rustc -vV | sed -n 's/^host: \([^-]*\)-pc-windows-msvc$/\1/p')
+              test "$ASSET" = "QuickCrop-windows-$arch.exe"
               cp target/compact/quickcrop.exe "dist/$ASSET"
               ;;
             Linux)
               cargo build --locked --profile compact --no-default-features
               ./scripts/test-linux-x11.sh
+              ./scripts/test-linux-wayland.sh
+              LANGUAGE=vi target/compact/quickcrop --ocr assets/ocr-warmup/vi.png > "$RUNNER_TEMP/ocr.txt"
+              grep -F "Chụp màn hình" "$RUNNER_TEMP/ocr.txt"
+              grep -F "Hà Nội" "$RUNNER_TEMP/ocr.txt"
               cp target/compact/quickcrop "dist/$ASSET"
               ;;
           esac
@@ -103,13 +115,9 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  publish:
-    needs: [version, build]
+  bundle:
+    needs: build
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    env:
-      TAG: v${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -118,13 +126,72 @@ jobs:
         with:
           path: release
           merge-multiple: true
-      - name: Bundle both Linux architectures
+      - name: Create one download per platform
         run: |
-          for arch in x86_64 aarch64; do
-            install -Dm755 "release/QuickCrop-linux-$arch" "linux/$arch/quickcrop"
-            mv "release/QuickCrop-linux-$arch" "$RUNNER_TEMP/"
-          done
-          tar -C linux -czf release/QuickCrop-linux.tar.gz x86_64/quickcrop aarch64/quickcrop
+          sudo apt-get update -qq
+          sudo apt-get install -y nsis
+          ./scripts/package-desktop.sh release
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: installers
+          path: release/*
+          if-no-files-found: error
+          retention-days: 3
+
+  verify:
+    needs: bundle
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, windows-2025, windows-11-arm, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: installers
+      - if: runner.os == 'macOS'
+        run: |
+          ditto -x -k QuickCrop-macos-universal.zip .
+          codesign --verify --strict QuickCrop.app
+          arch -"$(uname -m)" QuickCrop.app/Contents/MacOS/quickcrop --version
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'QuickCrop test'
+          $p = Start-Process .\QuickCrop-windows.exe -ArgumentList "/S /EXTRACT /D=$out" -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "Installer failed" }
+          $exe = Join-Path $out 'QuickCrop.exe'
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 60) + 4)
+          $expected = if ($env:RUNNER_ARCH -eq 'ARM64') { 0xAA64 } else { 0x8664 }
+          if ($machine -ne $expected) { throw "Incorrect architecture" }
+          $app = Start-Process $exe -ArgumentList '--version' -PassThru -Wait
+          if ($app.ExitCode -ne 0) { throw "QuickCrop failed to start" }
+      - if: runner.os == 'Linux'
+        run: |
+          tar -xzf QuickCrop-linux.tar.gz
+          export XDG_DATA_HOME="$RUNNER_TEMP/Test folder"
+          ./'Install QuickCrop'
+          cmp "$(uname -m)/quickcrop" "$XDG_DATA_HOME/quickcrop/quickcrop"
+          "$XDG_DATA_HOME/quickcrop/quickcrop" --version
+
+  publish:
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || inputs.publish)
+    needs: [version, verify]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: v${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: installers
+          path: release
       - name: Sign update packages
         env:
           QUICKCROP_SIGNING_KEY: ${{ secrets.QUICKCROP_SIGNING_KEY }}

@@ -2,6 +2,8 @@
 
 [Hướng dẫn sử dụng](guide.md) · [English](shortcuts-en.md)
 
+Trên Wayland, phím thực tế do desktop cấp. Mở QuickCrop và bấm **Mở** cạnh thao tác nếu chưa có phím tắt.
+
 ## Phím mặc định
 
 | Thao tác | macOS | Windows và Linux |

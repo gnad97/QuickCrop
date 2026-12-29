@@ -4,6 +4,22 @@ Chụp một vùng màn hình, đánh dấu chi tiết rồi nhấn **Enter** đ
 
 [Hướng dẫn sử dụng](docs/guide.md) · [Phím tắt](docs/shortcuts.md) · [Các phiên bản](https://github.com/gnad97/QuickCrop/releases) · [English guide](docs/guide-en.md)
 
+## Chọn bản cho máy của bạn
+
+| Hệ điều hành | Cách mở |
+| --- | --- |
+| macOS 14 trở lên | Giải nén, kéo QuickCrop.app vào Applications rồi mở ứng dụng. |
+| Windows | Mở **QuickCrop-windows.exe**. Bộ cài tự chọn bản phù hợp và thêm QuickCrop vào Start. |
+| Linux | Giải nén rồi chạy **Install QuickCrop**. Ứng dụng tự chọn bản phù hợp và xuất hiện trong menu ứng dụng. |
+
+Trên Wayland, desktop quản lý quyền chụp và phím tắt. Nếu thiếu biểu tượng khay hệ thống hoặc phím tắt, mở QuickCrop rồi bấm **Mở** bên cạnh thao tác trong **Chung**.
+
+Khi Linux thiếu Tesseract, chọn **Chung → Cài OCR** và xác nhận nếu hệ thống yêu cầu. Tính năng này dùng PackageKit.
+
+## Cập nhật
+
+Bấm **Giới thiệu → Kiểm tra và cập nhật** hoặc **Auto Update** trong menu QuickCrop. Nếu có bản mới, ứng dụng xác minh gói, cài và mở lại sau khi bạn hoàn tất thao tác đang làm. QuickCrop chỉ kiểm tra khi bạn bấm nút.
+
 ## Bắt đầu
 
 Mở QuickCrop rồi bấm biểu tượng trên thanh menu macOS hoặc khay hệ thống Windows và Linux.

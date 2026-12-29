@@ -3,7 +3,7 @@ set -euo pipefail
 tag=$1
 dir=$2
 notes=$PWD/release-notes.md
-printf 'Linux X11 · Extract and run `./$(uname -m)/quickcrop`.\n\nUse **Auto Update** from the tray menu to check for a newer version.\n\n' > "$notes"
+printf 'Windows · Run QuickCrop-windows.exe.\n\nLinux X11 / Wayland · Extract and open **Install QuickCrop**.\n\nChoose **Auto Update** in the tray menu or **Check for updates** in **About**.\n\n' > "$notes"
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
 tmp=$(mktemp -d)
 trap 'rm -r "$tmp"' EXIT
@@ -12,7 +12,7 @@ unset QUICKCROP_SIGNING_KEY
 openssl pkey -in "$tmp/key" -pubout -outform DER | tail -c 32 | cmp - packaging/update-key.bin
 openssl pkey -in "$tmp/key" -pubout -out "$tmp/pub"
 cd "$dir"
-assets=(QuickCrop-macos-universal.zip QuickCrop-windows-x86_64.exe QuickCrop-linux.tar.gz)
+assets=(QuickCrop-macos-universal.zip QuickCrop-windows.exe QuickCrop-linux.tar.gz)
 test "$(find . -mindepth 1 | wc -l)" -eq "${#assets[@]}"
 for asset in "${assets[@]}"; do
   test -s "$asset" && test ! -L "$asset" || exit 1

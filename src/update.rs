@@ -1,4 +1,4 @@
-//! Signed, private GitHub Releases. GitHub CLI owns the credentials.
+//! On-demand updates from public, signed GitHub Releases.
 use crate::lang::t;
 use ed25519_dalek::{Signature, VerifyingKey};
 use std::{
@@ -7,7 +7,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-const REPO: &str = "github.com/gnad97/QuickCrop";
+const REPO: &str = "gnad97/QuickCrop";
 pub const RELEASE: Option<&str> = option_env!("QUICKCROP_VERSION");
 pub const VERSION: &str = match RELEASE {
     Some(v) => v,
@@ -18,7 +18,7 @@ const PUBLIC_KEY: &[u8; 32] = include_bytes!("../packaging/update-key.bin");
 fn asset() -> Result<&'static str, String> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64" | "x86_64") => Ok("QuickCrop-macos-universal.zip"),
-        ("windows", "x86_64") => Ok("QuickCrop-windows-x86_64.exe"),
+        ("windows", "x86_64" | "aarch64") => Ok("QuickCrop-windows.exe"),
         ("linux", "x86_64" | "aarch64") => Ok("QuickCrop-linux.tar.gz"),
         _ => Err("Unsupported update target".into()),
     }
@@ -37,68 +37,55 @@ fn version(text: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(out)
 }
 
-fn gh() -> Result<Command, String> {
-    let mut paths: Vec<PathBuf> = Vec::new();
-    #[cfg(unix)]
-    paths.extend(
-        [
-            "/opt/homebrew/bin/gh",
-            "/usr/local/bin/gh",
-            "/usr/bin/gh",
-            "/snap/bin/gh",
-        ]
-        .map(PathBuf::from),
-    );
-    #[cfg(windows)]
-    if let Some(root) = std::env::var_os("ProgramFiles") {
-        paths.push(PathBuf::from(root).join("GitHub CLI/gh.exe"));
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        paths.extend(
-            std::env::split_paths(&path)
-                .filter(|p| p.is_absolute())
-                .map(|p| p.join(if cfg!(windows) { "gh.exe" } else { "gh" })),
-        );
-    }
-    let exe = paths
-        .into_iter()
-        .find(|path| path.is_file())
-        .ok_or(t("Cần cài GitHub CLI", "Install GitHub CLI"))?;
-    let mut cmd = Command::new(exe);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    cmd.env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .stdin(Stdio::null());
-    Ok(cmd)
+fn fetch(url: &str, limit: u64, seconds: u64) -> Result<Vec<u8>, ureq::Error> {
+    let agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .user_agent(concat!("QuickCrop/", env!("CARGO_PKG_VERSION")))
+        .timeout_global(Some(std::time::Duration::from_secs(seconds)))
+        .build()
+        .new_agent();
+    agent
+        .get(url)
+        .call()?
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
 }
 
-fn run(cmd: &mut Command) -> Result<Vec<u8>, String> {
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(t(
-            "Kiểm tra kết nối và gh auth login",
-            "Check connection and gh auth login",
-        )
-        .into());
-    }
-    Ok(output.stdout)
+fn network_error(err: ureq::Error) -> String {
+    eprintln!("Update: {err}");
+    t(
+        "Không tải được bản cập nhật. Hãy thử lại sau.",
+        "Unable to download the update. Try again later.",
+    )
+    .into()
 }
 
-pub fn latest() -> Result<String, String> {
-    let raw = run(gh()?.args([
-        "release", "view", "-R", REPO, "--json", "tagName", "--jq", ".tagName",
-    ]))?;
-    let text = String::from_utf8(raw).map_err(|e| e.to_string())?;
-    let tag = text
-        .trim()
-        .strip_prefix('v')
+fn latest() -> Result<Option<(String, String)>, String> {
+    let raw = match fetch(
+        &format!("https://api.github.com/repos/{REPO}/releases/latest"),
+        2 * 1024 * 1024,
+        20,
+    ) {
+        Ok(raw) => raw,
+        Err(ureq::Error::StatusCode(404)) => return Ok(None),
+        Err(e) => return Err(network_error(e)),
+    };
+    parse_release(&raw).map(Some)
+}
+
+fn parse_release(raw: &[u8]) -> Result<(String, String), String> {
+    let release: serde_json::Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+    let tag = release["tag_name"]
+        .as_str()
+        .and_then(|s| s.strip_prefix('v'))
         .filter(|v| version(v).is_some())
         .ok_or("Invalid release version")?;
-    Ok(tag.to_string())
+    Ok((
+        tag.to_owned(),
+        release["body"].as_str().unwrap_or_default().to_owned(),
+    ))
 }
 
 fn verify(key: &[u8; 32], tag: &str, name: &str, bytes: &[u8], signature: &[u8]) -> bool {
@@ -130,51 +117,53 @@ fn signature(notes: &str, name: &str) -> Option<[u8; 64]> {
     Some(sig)
 }
 
-fn download(dir: &Path, tag: &str) -> Result<PathBuf, String> {
+fn download(dir: &Path, tag: &str, notes: &str) -> Result<PathBuf, String> {
     let name = asset()?;
-    let notes = run(gh()?.args([
-        "release", "view", tag, "-R", REPO, "--json", "body", "--jq", ".body",
-    ]))?;
-    let sig =
-        signature(&String::from_utf8_lossy(&notes), name).ok_or("Missing release signature")?;
-    run(gh()?
-        .args([
-            "release",
-            "download",
-            tag,
-            "-R",
-            REPO,
-            "--pattern",
-            name,
-            "--dir",
-        ])
-        .arg(dir))?;
+    let sig = signature(notes, name).ok_or("Missing release signature")?;
+    let bytes = fetch(
+        &format!("https://github.com/{REPO}/releases/download/{tag}/{name}"),
+        128 * 1024 * 1024,
+        180,
+    )
+    .map_err(network_error)?;
     let path = dir.join(name);
-    let len = fs::metadata(&path).map_err(|e| e.to_string())?.len();
-    if !(1..=128 * 1024 * 1024).contains(&len) {
-        return Err("Invalid update size".into());
-    }
-    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
     if !verify(PUBLIC_KEY, tag, name, &bytes, &sig) {
         return Err(t("Chữ ký cập nhật không hợp lệ", "Invalid update signature").into());
     }
+    fs::write(&path, bytes).map_err(|e| e.to_string())?;
     Ok(path)
 }
 
 pub fn install_newer() -> Result<Option<String>, String> {
-    let next = latest()?;
+    let Some((next, notes)) = latest()? else {
+        return Ok(None);
+    };
     if version(&next) <= version(VERSION) {
         return Ok(None);
     }
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let path = download(dir.path(), &format!("v{next}"))?;
+    let path = download(dir.path(), &format!("v{next}"), &notes)?;
     install(&path).map_err(|e| e.to_string())?;
     Ok(Some(next))
 }
 
 #[cfg(windows)]
 fn install(path: &Path) -> std::io::Result<()> {
-    self_replace::self_replace(path)
+    use std::os::windows::process::CommandExt;
+    let dir = tempfile::tempdir()?;
+    let mut target = std::ffi::OsString::from("/D=");
+    target.push(dir.path());
+    // NSIS requires /D= to be the final, unquoted argument.
+    let status = Command::new(path)
+        .args(["/S", "/EXTRACT"])
+        .raw_arg(target)
+        .creation_flags(0x08000000)
+        .status()?;
+    let exe = dir.path().join("QuickCrop.exe");
+    if !status.success() || !exe.is_file() || fs::metadata(&exe)?.len() == 0 {
+        return Err(std::io::Error::other("Invalid QuickCrop installer"));
+    }
+    self_replace::self_replace(exe)
 }
 
 #[cfg(target_os = "linux")]
@@ -235,9 +224,65 @@ fn install(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+// Keep the pipe open until process teardown, so the replacement can wait
+// for hotkeys and the single-instance handle to be released.
+pub fn restart(exe: &Path) -> std::io::Result<()> {
+    let mut child = Command::new(exe)
+        .arg("--after-update")
+        .stdin(Stdio::piped())
+        .spawn()?;
+    std::mem::forget(child.stdin.take());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a local macOS package built by bundle-macos.sh"]
+    fn swap_disposable_bundle() {
+        // Run the installer only from a private copy of the test executable.
+        let name = "update::tests::swap_disposable_bundle";
+        let package = std::env::current_dir()
+            .unwrap()
+            .join("dist/install-test/QuickCrop-macos-universal.zip");
+        if std::env::var_os("QC_TEST_BUNDLE_CHILD").is_some() {
+            let exe = std::env::current_exe().unwrap();
+            assert!(exe.ends_with("Fixture.app/Contents/MacOS/quickcrop"));
+            let invalid = tempfile::NamedTempFile::new().unwrap();
+            assert!(install(invalid.path()).is_err());
+            assert!(exe.exists());
+            install(&package).unwrap();
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("Fixture.app/Contents/MacOS/quickcrop");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let child = Command::new(&exe)
+            .args(["--exact", name, "--ignored"])
+            .env("QC_TEST_BUNDLE_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(child.success());
+        let out = Command::new(&exe).arg("--version").output().unwrap();
+        assert!(out.status.success());
+        assert!(out.stdout.starts_with(b"QuickCrop "));
+    }
+    #[test]
+    fn release_metadata() {
+        assert_eq!(
+            parse_release(br#"{"tag_name":"v1.2.3","body":"line\nnotes"}"#).unwrap(),
+            ("1.2.3".into(), "line\nnotes".into())
+        );
+        assert!(parse_release(br#"{"tag_name":"v1.2.3/other"}"#).is_err());
+    }
+    #[test]
+    #[ignore = "uses public network"]
+    fn public_metadata() {
+        latest().unwrap();
+    }
     #[test]
     fn numeric_versions_only() {
         assert!(version("0.1.10") > version("0.1.9"));
@@ -269,9 +314,10 @@ mod tests {
         assert!(!verify(PUBLIC_KEY, "v1.2.3", "linux", b"package", &sig));
     }
     #[test]
-    #[ignore = "requires authenticated GitHub CLI and a published release"]
+    #[ignore = "requires network and a signed public release"]
     fn verify_latest_without_installing() {
         let dir = tempfile::tempdir().unwrap();
-        download(dir.path(), &format!("v{}", latest().unwrap())).unwrap();
+        let (next, notes) = latest().unwrap().unwrap();
+        download(dir.path(), &format!("v{next}"), &notes).unwrap();
     }
 }

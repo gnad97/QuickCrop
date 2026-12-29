@@ -162,7 +162,12 @@ impl Overlay {
                 let painter = ui.painter().with_clip_rect(ctx.content_rect());
                 painter.rect_stroke(r, 2., Stroke::new(1., ACCENT), StrokeKind::Outside);
                 for side in [r.left_center(), r.right_center()] {
-                    square(&painter, side, Color32::WHITE, ACCENT);
+                    square(
+                        &painter,
+                        side,
+                        Color32::WHITE,
+                        Color32::from_black_alpha(135),
+                    );
                 }
             });
         if resizing

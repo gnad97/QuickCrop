@@ -12,6 +12,11 @@ impl Overlay {
         self.edit_everything();
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn fit_portal_image(&mut self) {
+        self.framed = true;
+    }
+
     /// Where the image goes on the screen.
     pub(super) fn placement(&self, screen: Rect, pixels_per_point: f32) -> Xform {
         if !self.framed {

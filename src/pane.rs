@@ -59,7 +59,11 @@ impl Pane {
         #[cfg(target_os = "linux")]
         let attributes = {
             use winit::platform::x11::WindowAttributesExtX11;
-            attributes.with_override_redirect(true)
+            if platform::is_wayland() {
+                attributes.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)))
+            } else {
+                attributes.with_override_redirect(true)
+            }
         };
         let window = event_loop
             .create_window(attributes)
@@ -93,10 +97,18 @@ impl Pane {
             self.window.set_cursor(CursorIcon::Crosshair);
         }
         platform::place_overlay(&self.window, self.display);
-        let size = platform::display_pixels(self.display).ok_or("display not found")?;
+        let size = if platform::is_wayland() {
+            self.window.inner_size().into()
+        } else {
+            platform::display_pixels(self.display).ok_or("display not found")?
+        };
         self.surface = Some(gpu.surface(self.window.clone(), size)?);
         let images = gpu.upload(&mut self.painter, &shot.image);
         let mut overlay = Overlay::new(images.screen.0, images.screen.1, images.size);
+        #[cfg(target_os = "linux")]
+        if platform::is_wayland() {
+            overlay.fit_portal_image();
+        }
         match command {
             Command::Region => {}
             Command::Screen => overlay.edit_everything(),
@@ -254,6 +266,16 @@ impl Pane {
         let (Some(session), Some(surface)) = (&mut self.session, &self.surface) else {
             return Ok(None);
         };
+        if platform::is_wayland() {
+            let size: [u32; 2] = self.window.inner_size().into();
+            if size.contains(&0) {
+                return Ok(None);
+            }
+            if size != session.size {
+                gpu.configure(surface, size)?;
+                session.size = size;
+            }
+        }
         // Getting a frame waits for the display. While dragging, do that before
         // looking at the pointer, to draw it where it is now. Otherwise do it last,
         // so that keys and clicks take effect at once.
@@ -266,7 +288,7 @@ impl Pane {
             }
             let events = &mut self.input.egui_input_mut().events;
             let is_button = |e: &egui::Event| matches!(e, egui::Event::PointerButton { .. });
-            if !events.iter().any(is_button) {
+            if !platform::is_wayland() && !events.iter().any(is_button) {
                 let (x, y) = platform::pointer_in(&self.window);
                 events.push(egui::Event::PointerMoved(pos2(x, y)));
             }

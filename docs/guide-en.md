@@ -31,3 +31,9 @@ To copy a **HEX color**, hover inside your selection and press **Tab**. QuickCro
 Click a shortcut and press a new combination. Press **Esc** to cancel or **Delete** to clear it. You can also change the language and save folder, launch at login, or hide the tray icon. Reopen QuickCrop to restore the icon.
 
 [Report a bug](https://github.com/gnad97/QuickCrop/issues/new?template=bug.md) · [Send feedback](https://github.com/gnad97/QuickCrop/issues/new?template=feedback.md)
+
+## Updating QuickCrop
+
+Choose **About → Check for updates** or **Auto Update** in the tray menu. Finish any open edit. QuickCrop reopens when the update is installed.
+
+On Linux, if text recognition is missing, choose **General → Install OCR** and approve the system package prompt.

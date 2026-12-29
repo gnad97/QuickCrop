@@ -47,6 +47,11 @@ fn main() {
         #[cfg(feature = "tools")]
         ["--bench", count, "--settings"] => app::run(count.parse().unwrap_or(3), true),
         ["--launch-at-login", wanted] => launch_at_login(wanted),
+        ["--after-update"] => {
+            // The old instance holds the other end until it exits.
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            app::run(0, false)
+        }
         ["--settings"] => app::run(0, true),
         // Finder and `open` may pass arguments of their own.
         _ => app::run(0, false),
@@ -124,6 +129,9 @@ fn demo(input: &str, out_dir: &str) -> Result<(), String> {
     };
     let mut waiting = overlay::Overlay::new(images.screen.0, images.screen.1, images.size);
     let select = render(&mut waiting, pos2(w * 0.2, h * 0.2))?;
+    waiting.selection =
+        Some(Rect::from_min_max(pos2(w * 0.12, h * 0.25), pos2(w * 0.88, h * 0.71)).round());
+    let selection = render(&mut waiting, pos2(w * 0.44, h * 0.355))?;
     overlay.select(0);
     let hover = render(&mut overlay, pos2(w * 0.1875, h * 0.2875))?;
     overlay.select(3);
@@ -136,13 +144,16 @@ fn demo(input: &str, out_dir: &str) -> Result<(), String> {
     measuring.toggle_ruler(&ctx, 2.);
     let ruler = render(&mut measuring, pos2(w * 0.25, h * 0.25))?;
     let mut settings_images = Vec::new();
-    for (name, lang) in [
-        ("settings-vi.png", lang::Lang::Vi),
-        ("settings-en.png", lang::Lang::En),
+    for (name, lang, about) in [
+        ("settings-vi.png", lang::Lang::Vi, false),
+        ("about-vi.png", lang::Lang::Vi, true),
+        ("about-en.png", lang::Lang::En, true),
+        ("settings-en.png", lang::Lang::En, false),
     ] {
         lang::set(lang);
         let recording = (lang == lang::Lang::En).then_some(settings::Command::Screen);
         let state = settings_ui::SettingsUi {
+            about,
             recording,
             can_capture: recording.is_none(),
             ..Default::default()
@@ -150,12 +161,13 @@ fn demo(input: &str, out_dir: &str) -> Result<(), String> {
         let folder =
             recording.map(|_| "/Users/me/Some very long folder name for screenshots".into());
         let mut values = settings::Settings::default();
-        values.lang = lang;
+        values.lang = recording.map(|_| lang);
         values.folder = folder;
         let size = settings_ui::SIZE;
         let mut image = None;
         for _ in 0..2 {
             let mut input = egui::RawInput {
+                events: vec![egui::Event::PointerGone],
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
                 max_texture_side: Some(gpu.max_texture_side()),
                 ..Default::default()
@@ -182,6 +194,7 @@ fn demo(input: &str, out_dir: &str) -> Result<(), String> {
     save("tray.png", tray_preview())?;
     save("framed.png", framed)?;
     save("select.png", select)?;
+    save("selection.png", selection)?;
     save("hover.png", hover)?;
     save("editor.png", editor)?;
     save("ruler.png", ruler)?;

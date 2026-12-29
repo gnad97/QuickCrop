@@ -1,4 +1,5 @@
-//! X11 backend. XWayland cannot capture native Wayland surfaces.
+//! X11 capture and Wayland portal integration.
+mod wayland;
 use super::{Frame, desktop::Monitor};
 use egui_winit::winit::window::Window;
 use std::{
@@ -8,6 +9,7 @@ use std::{
     process::{Command, Stdio},
     sync::OnceLock,
 };
+pub use wayland::{portal_capture, portal_shortcuts};
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -26,18 +28,27 @@ pub const SYMBOL_FONTS: &[&str] = &["/usr/share/fonts/truetype/noto/NotoSansSymb
 
 fn x11() -> Option<(&'static RustConnection, u32)> {
     static X: OnceLock<Option<(RustConnection, usize)>> = OnceLock::new();
+    if is_wayland() {
+        return None;
+    }
     let (c, index) = X.get_or_init(|| x11rb::connect(None).ok()).as_ref()?;
     Some((c, c.setup().roots[*index].root))
 }
 
+pub fn is_wayland() -> bool {
+    static SESSION: OnceLock<bool> = OnceLock::new();
+    *SESSION.get_or_init(|| {
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty())
+            || std::env::var_os("WAYLAND_SOCKET").is_some()
+    })
+}
+
 pub fn check_session() -> Result<(), String> {
-    if std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland")
-        || std::env::var_os("WAYLAND_DISPLAY").is_some()
-    {
-        return Err(
-            "QuickCrop requires an X11 login session. Native Wayland capture is not supported yet."
-                .into(),
-        );
+    if is_wayland() {
+        return Ok(());
+    }
+    if std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland") {
+        return Err("Wayland session has no Wayland socket".into());
     }
     x11()
         .map(|_| ())
@@ -155,11 +166,12 @@ pub fn give_focus_to(app: &UserApp) {
     }
 }
 
-pub fn open(target: &str) {
-    let _ = Command::new("xdg-open")
+pub fn open(target: &str) -> bool {
+    Command::new("xdg-open")
         .arg(target)
         .spawn()
-        .map(|mut child| std::thread::spawn(move || child.wait()));
+        .map(|mut child| std::thread::spawn(move || child.wait()))
+        .is_ok()
 }
 pub fn open_keyboard_settings() {
     for cmd in [
@@ -257,10 +269,94 @@ pub fn ocr_languages() -> Vec<String> {
         })
         .unwrap_or_default()
 }
+pub fn has_ocr() -> bool {
+    std::env::var_os("PATH").is_some_and(|value| {
+        std::env::split_paths(&value).any(|path| path.join("tesseract").is_file())
+    })
+}
+
+// Only called by the explicit Install OCR button. Let the desktop authorize
+// the package manager, without ever running QuickCrop itself as root.
+pub fn install_ocr() -> Result<(), String> {
+    let vi = wants_vietnamese();
+    let packages = if Path::new("/usr/bin/apt-get").exists() {
+        ["tesseract-ocr", "tesseract-ocr-eng", "tesseract-ocr-vie"]
+    } else if Path::new("/usr/bin/pacman").exists() {
+        ["tesseract", "tesseract-data-eng", "tesseract-data-vie"]
+    } else {
+        [
+            "tesseract",
+            "tesseract-langpack-eng",
+            "tesseract-langpack-vie",
+        ]
+    };
+    let mut cmd =
+        if !Path::new("/usr/bin/pkcon").is_file() && Path::new("/usr/bin/apt-get").is_file() {
+            let mut apt = Command::new("/usr/bin/pkexec");
+            apt.args([
+                "/usr/bin/apt-get",
+                "install",
+                "-y",
+                "--no-install-recommends",
+            ]);
+            apt
+        } else {
+            let mut pk = Command::new("/usr/bin/pkcon");
+            pk.args(["-y", "install"]);
+            pk
+        };
+    cmd.args(&packages[..if vi { 3 } else { 2 }]);
+    if cmd.status().is_ok_and(|s| s.success()) && !ocr_languages().is_empty() {
+        Ok(())
+    } else {
+        Err(crate::lang::t(
+            "Không cài được OCR. Hãy cài Tesseract từ kho ứng dụng.",
+            "Install Tesseract from your software manager.",
+        )
+        .into())
+    }
+}
+
+fn wants_vietnamese() -> bool {
+    crate::lang::system() == crate::lang::Lang::Vi || crate::lang::t("vi", "en") == "vi"
+}
+
 pub fn recognize_text(png: &[u8]) -> Result<String, String> {
+    let image = image::load_from_memory(png).map_err(|e| e.to_string())?;
+    recognize_image(&image.into_rgba8())
+}
+
+pub fn recognize_image(image: &image::RgbaImage) -> Result<String, String> {
+    // Send raw grayscale directly to Tesseract. Enlarge small UI snippets
+    // only, keeping the temporary buffer bounded on high-DPI screens.
+    let mut gray = image::imageops::grayscale(image);
+    let mut lo = 255u8;
+    let mut hi = 0u8;
+    let mut sum = 0u64;
+    for &v in gray.as_raw() {
+        lo = lo.min(v);
+        hi = hi.max(v);
+        sum += u64::from(v);
+    }
+    if hi <= lo.saturating_add(4) {
+        return Ok(String::new());
+    }
+    let dark = sum < u64::from(gray.width()) * u64::from(gray.height()) * 128;
+    for v in gray.as_mut() {
+        let scaled = (u16::from(*v - lo) * 255 / u16::from(hi - lo)) as u8;
+        *v = if dark { 255 - scaled } else { scaled };
+    }
+    let (w, h) = gray.dimensions();
+    if w <= 1600 && h <= 96 {
+        gray = image::imageops::resize(&gray, w * 2, h * 2, image::imageops::FilterType::Triangle);
+    }
     let available = ocr_languages();
     let mut languages = Vec::new();
-    for lang in ["eng", "vie"] {
+    for lang in if wants_vietnamese() {
+        ["vie", "eng"]
+    } else {
+        ["eng", "vie"]
+    } {
         if available.iter().any(|s| s == lang) {
             languages.push(lang);
         }
@@ -280,11 +376,51 @@ pub fn recognize_text(png: &[u8]) -> Result<String, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
-    let sent = child.stdin.take().unwrap().write_all(png);
+    let sent = {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "P5\n{} {}\n255", gray.width(), gray.height())
+            .and_then(|_| stdin.write_all(gray.as_raw()))
+    };
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).into_owned());
     }
     sent.map_err(|e| e.to_string())?;
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// One instance per user and X display. Abstract sockets disappear on exit.
+pub fn forward_reopen(reopen: impl Fn() + Send + 'static) -> Result<bool, String> {
+    use std::os::{
+        linux::net::SocketAddrExt,
+        unix::net::{SocketAddr, UnixDatagram},
+    };
+    let display = std::env::var(if is_wayland() {
+        "WAYLAND_DISPLAY"
+    } else {
+        "DISPLAY"
+    })
+    .unwrap_or_default();
+    let user = std::env::var("USER").unwrap_or_default();
+    let name = format!("app.quickcrop.{user}.{display}");
+    let addr = SocketAddr::from_abstract_name(name).map_err(|e| e.to_string())?;
+    let socket = match UnixDatagram::bind_addr(&addr) {
+        Ok(socket) => socket,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            UnixDatagram::unbound()
+                .and_then(|s| s.send_to_addr(b"open", &addr))
+                .map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    std::thread::spawn(move || {
+        let mut msg = [0; 4];
+        while let Ok(len) = socket.recv(&mut msg) {
+            if &msg[..len] == b"open" {
+                reopen();
+            }
+        }
+    });
+    Ok(false)
 }
