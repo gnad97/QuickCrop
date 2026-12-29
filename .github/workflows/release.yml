@@ -44,7 +44,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-26
             asset: QuickCrop-macos-universal.zip
           - os: windows-2025
             asset: QuickCrop-windows-x86_64.exe
@@ -143,7 +143,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-15-intel, windows-2025, windows-11-arm, ubuntu-24.04, ubuntu-24.04-arm]
+        os: [macos-26, macos-26-intel, windows-2025, windows-11-arm, ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
