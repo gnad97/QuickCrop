@@ -17,15 +17,17 @@ Section
   ${If} $3 != 1
     Goto unsupported
   ${EndIf}
+  ; IsWow64Process2 writes a USHORT. Compare the low word numerically.
+  IntOp $2 $2 & 0xFFFF
   ClearErrors
-  ${If} $2 == 0xAA64
+  ${If} $2 = 0xAA64
     File /oname=QuickCrop.exe "QuickCrop-ARM64.exe"
-  ${ElseIf} $2 == 0x8664
+  ${ElseIf} $2 = 0x8664
     File /oname=QuickCrop.exe "QuickCrop-x64.exe"
   ${Else}
     unsupported:
     MessageBox MB_OK|MB_ICONSTOP "QuickCrop requires Windows 10 or later on x64 or ARM64." /SD IDOK
-    SetErrorLevel 1
+    SetErrorLevel 11
     Quit
   ${EndIf}
   IfErrors failed
@@ -34,7 +36,7 @@ Section
   ClearErrors
   ${GetOptions} "$0" "/EXTRACT" $1
   IfErrors install
-  Quit
+  Goto done
   install:
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\QuickCrop.lnk" "$INSTDIR\QuickCrop.exe"
@@ -42,9 +44,12 @@ Section
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\QuickCrop" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   Exec '"$INSTDIR\QuickCrop.exe" --settings'
   IfErrors failed
-  Quit
+  done:
+  SetErrorLevel 0
+  Goto end
   failed:
-  SetErrorLevel 1
+  SetErrorLevel 12
+  end:
 SectionEnd
 
 Section "Uninstall"
