@@ -229,6 +229,8 @@ mod tests {
             (shift | cmd, KeyCode::Digit4, "⇧⌘4"),
             (ModifiersState::ALT, KeyCode::KeyS, "⌥S"),
             (none, KeyCode::F5, "F5"),
+            (none, KeyCode::PrintScreen, "PrtSc"),
+            (shift, KeyCode::PrintScreen, "⇧PrtSc"),
             (cmd, KeyCode::Escape, "⌘Escape"),
             (ModifiersState::CONTROL, KeyCode::BracketRight, "⌃]"),
             (cmd, KeyCode::ArrowUp, "⌘↑"),

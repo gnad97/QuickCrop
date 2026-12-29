@@ -118,6 +118,13 @@ jobs:
         with:
           path: release
           merge-multiple: true
+      - name: Bundle both Linux architectures
+        run: |
+          for arch in x86_64 aarch64; do
+            install -Dm755 "release/QuickCrop-linux-$arch" "linux/$arch/quickcrop"
+            mv "release/QuickCrop-linux-$arch" "$RUNNER_TEMP/"
+          done
+          tar -C linux -czf release/QuickCrop-linux.tar.gz x86_64/quickcrop aarch64/quickcrop
       - name: Sign update packages
         env:
           QUICKCROP_SIGNING_KEY: ${{ secrets.QUICKCROP_SIGNING_KEY }}
@@ -127,4 +134,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           test "$(gh api "repos/$GITHUB_REPOSITORY/branches/master" --jq .commit.sha)" = "$GITHUB_SHA"
-          gh release create "$TAG" release/* --target "$GITHUB_SHA" --title "QuickCrop $TAG" --generate-notes --latest
+          gh release create "$TAG" release/* --target "$GITHUB_SHA" --title "QuickCrop $TAG" --notes-file release-notes.md --latest

@@ -19,8 +19,7 @@ fn asset() -> Result<&'static str, String> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64" | "x86_64") => Ok("QuickCrop-macos-universal.zip"),
         ("windows", "x86_64") => Ok("QuickCrop-windows-x86_64.exe"),
-        ("linux", "x86_64") => Ok("QuickCrop-linux-x86_64"),
-        ("linux", "aarch64") => Ok("QuickCrop-linux-aarch64"),
+        ("linux", "x86_64" | "aarch64") => Ok("QuickCrop-linux.tar.gz"),
         _ => Err("Unsupported update target".into()),
     }
 }
@@ -114,9 +113,30 @@ fn verify(key: &[u8; 32], tag: &str, name: &str, bytes: &[u8], signature: &[u8])
     key.verify_strict(&msg, &sig).is_ok()
 }
 
+// The release body carries signatures so each platform has one download.
+// Treat all metadata as untrusted until the signed tag, name and bytes match.
+fn signature(notes: &str, name: &str) -> Option<[u8; 64]> {
+    let prefix = format!("<!-- quickcrop-ed25519 {name} ");
+    let value = notes
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix)?.strip_suffix(" -->"))?;
+    if value.len() != 128 || !value.is_ascii() {
+        return None;
+    }
+    let mut sig = [0; 64];
+    for (byte, pair) in sig.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(sig)
+}
+
 fn download(dir: &Path, tag: &str) -> Result<PathBuf, String> {
     let name = asset()?;
-    let signature = format!("{name}.sig");
+    let notes = run(gh()?.args([
+        "release", "view", tag, "-R", REPO, "--json", "body", "--jq", ".body",
+    ]))?;
+    let sig =
+        signature(&String::from_utf8_lossy(&notes), name).ok_or("Missing release signature")?;
     run(gh()?
         .args([
             "release",
@@ -126,13 +146,10 @@ fn download(dir: &Path, tag: &str) -> Result<PathBuf, String> {
             REPO,
             "--pattern",
             name,
-            "--pattern",
-            &signature,
             "--dir",
         ])
         .arg(dir))?;
     let path = dir.join(name);
-    let sig = fs::read(dir.join(signature)).map_err(|e| e.to_string())?;
     let len = fs::metadata(&path).map_err(|e| e.to_string())?.len();
     if !(1..=128 * 1024 * 1024).contains(&len) {
         return Err("Invalid update size".into());
@@ -155,9 +172,25 @@ pub fn install_newer() -> Result<Option<String>, String> {
     Ok(Some(next))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 fn install(path: &Path) -> std::io::Result<()> {
     self_replace::self_replace(path)
+}
+
+#[cfg(target_os = "linux")]
+fn install(path: &Path) -> std::io::Result<()> {
+    let file = tempfile::NamedTempFile::new()?;
+    let status = Command::new("/usr/bin/tar")
+        .env_remove("TAR_OPTIONS")
+        .arg("-xzOf")
+        .arg(path)
+        .arg(format!("{}/quickcrop", std::env::consts::ARCH))
+        .stdout(file.reopen()?)
+        .status()?;
+    if !status.success() || file.as_file().metadata()?.len() == 0 {
+        return Err(std::io::Error::other("Invalid QuickCrop archive"));
+    }
+    self_replace::self_replace(file.path())
 }
 
 #[cfg(target_os = "macos")]
@@ -211,6 +244,17 @@ mod tests {
         for invalid in ["0.1", "0.1.1-beta", "../1", "v1.0.0", "0.1.02", "0.1.2.3"] {
             assert_eq!(version(invalid), None);
         }
+    }
+    #[test]
+    fn signature_in_notes_is_specific_to_the_package() {
+        let note = format!(
+            "Notes\r\n<!-- quickcrop-ed25519 app.exe {} -->\r\n",
+            "af".repeat(64)
+        );
+        assert_eq!(signature(&note, "app.exe"), Some([0xaf; 64]));
+        assert_eq!(signature(&note, "app.zip"), None);
+        assert_eq!(signature(&note.replace("af", "0z"), "app.exe"), None);
+        assert_eq!(signature(&note.replace("af", "a"), "app.exe"), None);
     }
     #[test]
     fn signature_binds_release_target_and_payload() {

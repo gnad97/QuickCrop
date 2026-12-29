@@ -327,6 +327,30 @@ fn any_element_can_be_picked_up_with_any_tool() {
 }
 
 #[test]
+fn a_new_selection_never_inherits_move_from_the_previous_capture() {
+    let mut d = Driver::new();
+    d.overlay.edit_everything();
+    d.frame(vec![egui::Event::PointerMoved(pos2(200., 200.))]);
+    assert_eq!(d.cursor, CursorIcon::Move);
+    for ocr in [false, true] {
+        d.overlay = Driver::new().overlay;
+        d.overlay.ocr_only = ocr;
+        d.frame(vec![egui::Event::PointerGone]);
+        assert_eq!(d.cursor, CursorIcon::Crosshair);
+        d.button(pos2(100., 100.), true);
+        d.frame(vec![egui::Event::PointerMoved(pos2(600., 300.))]);
+        assert_eq!(d.cursor, CursorIcon::Crosshair);
+        let action = d.button(pos2(600., 300.), false);
+        if ocr {
+            assert_eq!(action, Some(Action::Ocr));
+        } else {
+            d.frame(vec![egui::Event::PointerMoved(pos2(200., 200.))]);
+            assert_eq!(d.cursor, CursorIcon::Move);
+        }
+    }
+}
+
+#[test]
 fn cursor_tracks_the_active_tool_including_initial_move() {
     let mut d = Driver::new();
     let cursor = |d: &mut Driver, pos: Pos2| {

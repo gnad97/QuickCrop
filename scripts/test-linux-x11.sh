@@ -28,7 +28,7 @@ wait_for() {
 }
 closed() { ! visible; }
 select_region() {
-    xdotool key ctrl+shift+2
+    xdotool key Print
     wait_for visible
     xdotool mousemove 100 100 mousedown 1 mousemove 690 430 sleep .3 mouseup 1
     sleep .6

@@ -6,9 +6,9 @@ use egui::{
 };
 
 use crate::lang::{Lang, t};
-use crate::settings::{Command, Settings, shortcut_label};
+use crate::settings::{Command, Settings, settings_key, shortcut_label};
 
-pub const SIZE: Vec2 = vec2(540.0, 504.0);
+pub const SIZE: Vec2 = vec2(540.0, 575.0);
 
 const ACCENT: Color32 = Color32::from_rgb(0, 122, 255);
 const BACKGROUND: Color32 = Color32::from_rgb(30, 30, 33);
@@ -22,6 +22,8 @@ const RED_HOVER: Color32 = Color32::from_rgb(240, 78, 68);
 const ERROR: Color32 = Color32::from_rgb(255, 120, 110);
 
 pub enum Change {
+    ShowSupport(bool),
+    HideIcon(bool),
     Language(Lang),
     LaunchAtLogin(bool),
     ChooseFolder,
@@ -36,6 +38,7 @@ pub enum Change {
 
 #[derive(Default)]
 pub struct SettingsUi {
+    pub support: bool,
     pub recording: Option<Command>,
     pub error: Option<String>,
     pub launch_at_login: bool,
@@ -53,7 +56,19 @@ impl SettingsUi {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
 
-                heading(ui, t("Chung", "General"));
+                ui.horizontal(|ui| {
+                    for (support, label) in [(false, t("Chung", "General")), (true, "Buy Me a Coffee")] {
+                        if button(ui, label, self.support == support).clicked() && self.support != support {
+                            change = Some(Change::ShowSupport(support));
+                        }
+                    }
+                });
+                ui.add_space(12.0);
+                if self.support {
+                    support_page(ui);
+                    return;
+                }
+
                 card(ui, |ui| {
                     row(ui, t("Ngôn ngữ", "Language"), |ui| {
                         // Laid out from the right.
@@ -99,6 +114,19 @@ impl SettingsUi {
                             }
                         },
                     );
+                    line(ui);
+                    let hide = if cfg!(target_os = "macos") {
+                        t("Ẩn biểu tượng thanh menu", "Hide menu bar icon")
+                    } else {
+                        t("Ẩn biểu tượng khay hệ thống", "Hide tray icon")
+                    };
+                    row(ui, hide, |ui| {
+                        if switch(ui, settings.hide_icon).clicked() {
+                            change = Some(Change::HideIcon(!settings.hide_icon));
+                        }
+                        let hint = t("Mở Cài đặt", "Open settings");
+                        ui.label(RichText::new(format!("{hint}  {}", shortcut_label(settings_key()))).size(12.0).color(MUTED));
+                    });
                 });
 
                 ui.add_space(18.0);
@@ -123,8 +151,8 @@ impl SettingsUi {
                     .color(MUTED),
                     #[cfg(not(target_os = "macos"))]
                     _ => RichText::new(t(
-                        "Chọn tổ hợp phím chưa được hệ thống hoặc ứng dụng khác sử dụng.",
-                        "Choose a shortcut not used by the system or another app.",
+                        "Nếu PrtSc bị trùng, hãy đổi phím tại đây.",
+                        "If PrtSc is taken, disable the system screenshot shortcut or change it here.",
                     ))
                     .color(MUTED),
                     #[cfg(target_os = "macos")]
@@ -200,6 +228,43 @@ impl SettingsUi {
         }
         change
     }
+}
+
+fn support_page(ui: &mut Ui) {
+    let yellow = Color32::from_rgb(255, 221, 0);
+    card(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(90.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
+            let center = rect.center();
+            let painter = ui.painter();
+            painter.circle_filled(center, 36.0, yellow);
+            let ink = Stroke::new(3.0, BACKGROUND);
+            painter.circle_stroke(center + vec2(14.0, 1.0), 7.0, ink);
+            painter.rect_filled(
+                egui::Rect::from_center_size(center - vec2(2.0, 0.0), vec2(30.0, 22.0)),
+                6.0,
+                BACKGROUND,
+            );
+            painter.line_segment([center + vec2(-18.0, 16.0), center + vec2(16.0, 16.0)], ink);
+            for x in [-8.0, 0.0, 8.0] {
+                painter.line_segment(
+                    [center + vec2(x, -22.0), center + vec2(x - 2.0, -15.0)],
+                    ink,
+                );
+            }
+            ui.add_space(18.0);
+            ui.label(RichText::new("Buy Me a Coffee").strong().size(23.0));
+            ui.add_space(12.0);
+            ui.label(t(
+                "Cảm ơn bạn đã dùng QuickCrop!",
+                "Thanks for using QuickCrop!",
+            ));
+            ui.add_space(24.0);
+            ui.label(RichText::new(t("Sắp ra mắt", "Coming soon")).color(yellow));
+            ui.add_space(90.0);
+        });
+    });
 }
 
 fn heading(ui: &mut Ui, text: &str) {
@@ -309,12 +374,16 @@ mod tests {
     #[test]
     fn controls_ask_for_the_right_change() {
         let settings = Settings::default();
+        assert!(matches!(
+            click(&settings, pos2(128.0, 28.0)),
+            Some(Change::ShowSupport(true))
+        ));
         // Positions as seen in the rendered window.
         for (y, command) in [
-            (274.0, Command::Region),
-            (317.0, Command::Screen),
-            (360.0, Command::Ocr),
-            (403.0, Command::Clipboard),
+            (329.0, Command::Region),
+            (372.0, Command::Screen),
+            (415.0, Command::Ocr),
+            (458.0, Command::Clipboard),
         ] {
             let change = click(&settings, pos2(400.0, y));
             assert!(
@@ -330,19 +399,23 @@ mod tests {
             );
         }
         assert!(matches!(
-            click(&settings, pos2(470.0, 60.0)),
+            click(&settings, pos2(470.0, 72.0)),
             Some(Change::Language(Lang::En))
         ));
         assert!(matches!(
-            click(&settings, pos2(484.0, 103.0)),
+            click(&settings, pos2(484.0, 115.0)),
             Some(Change::LaunchAtLogin(true))
         ));
         assert!(matches!(
-            click(&settings, pos2(484.0, 146.0)),
+            click(&settings, pos2(484.0, 158.0)),
             Some(Change::ChooseFolder)
         ));
         assert!(matches!(
-            click(&settings, pos2(480.0, 471.0)),
+            click(&settings, pos2(484.0, 244.0)),
+            Some(Change::HideIcon(true))
+        ));
+        assert!(matches!(
+            click(&settings, pos2(480.0, 543.0)),
             Some(Change::Quit)
         ));
     }

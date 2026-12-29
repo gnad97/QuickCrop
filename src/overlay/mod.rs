@@ -257,7 +257,9 @@ impl Overlay {
             action = self.shortcuts(&ctx, px);
             if self.ruler.is_none() {
                 self.pointer(&ctx, xf, px);
-                if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
+                if !self.editing {
+                    ctx.set_cursor_icon(CursorIcon::Crosshair);
+                } else if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
                     let (cursor, halo) = self.cursor_and_hover(pos, xf, px);
                     ctx.set_cursor_icon(cursor);
                     hovered = halo;

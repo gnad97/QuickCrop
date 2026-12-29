@@ -87,6 +87,11 @@ impl Pane {
 
     /// Load an image and place the window, still invisible, over the display.
     pub fn open(&mut self, gpu: &mut Gpu, shot: Shot, command: Command) -> Result<(), String> {
+        // The native window survives a capture. Clear the previous tool's cursor
+        // before the window is ever visible, even if the mouse has not moved.
+        if matches!(command, Command::Region | Command::Ocr) {
+            self.window.set_cursor(CursorIcon::Crosshair);
+        }
         platform::place_overlay(&self.window, self.display);
         let size = platform::display_pixels(self.display).ok_or("display not found")?;
         self.surface = Some(gpu.surface(self.window.clone(), size)?);
@@ -105,7 +110,16 @@ impl Pane {
         let input = self.input.egui_input_mut();
         let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
         viewport.native_pixels_per_point = Some(scale);
-        input.events = vec![egui::Event::PointerMoved(pos2(x, y))];
+        input.events.clear();
+        // Seed egui-winit as well as egui. Without a native pointer position
+        // egui-winit skips applying the first frame's cursor to the window.
+        let _ = self.input.on_window_event(
+            &self.window,
+            &WindowEvent::CursorMoved {
+                device_id: winit::event::DeviceId::dummy(),
+                position: winit::dpi::LogicalPosition::new(x, y).to_physical(scale as f64),
+            },
+        );
         // The pane is reused. Cmd+C / Cmd+S can close it before winit delivers
         // the modifier release, and hidden panes do not receive input.
         let _ = self.input.on_window_event(
@@ -219,6 +233,15 @@ impl Pane {
     }
 
     pub fn on_event(&mut self, event: &WindowEvent) {
+        if self.is_waiting()
+            && matches!(
+                event,
+                WindowEvent::CursorEntered { .. } | WindowEvent::Focused(true)
+            )
+        {
+            self.window.set_cursor(CursorIcon::Crosshair);
+            platform::show_crosshair();
+        }
         let repaint = self.input.on_window_event(&self.window, event).repaint;
         // Nothing follows the pointer until the drag starts: the system draws the cursor.
         let moved = matches!(event, WindowEvent::CursorMoved { .. });

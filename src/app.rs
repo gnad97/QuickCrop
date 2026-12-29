@@ -22,7 +22,7 @@ use crate::output;
 use crate::overlay::Action;
 use crate::pane::{Pane, Shot};
 use crate::platform::{self, Preferences};
-use crate::settings::{Command, Refusal, Settings, shortcut_label};
+use crate::settings::{Command, Refusal, Settings, settings_key, shortcut_label};
 use crate::settings_ui::Change;
 use crate::settings_window::{Outcome, SettingsWindow};
 use crate::tray_icons::{self, Animation, TrayImage};
@@ -43,7 +43,7 @@ enum Event {
     /// The clipboard held something that is not a readable image.
     NoImage,
     CheckUpdate,
-    Updated(bool, Result<Option<String>, String>),
+    Updated(Result<Option<String>, String>),
     OpenFolder,
     OpenSettings,
     FolderChosen(PathBuf),
@@ -105,7 +105,6 @@ pub struct App {
     ocr_warming: Arc<AtomicBool>,
     asked_permission: bool,
     notice_until: Option<Instant>,
-    check_at: Option<Instant>,
     checking: bool,
     installed: Option<String>,
     tray: Option<TrayIcon>,
@@ -163,7 +162,6 @@ pub fn run(bench: u32, open_settings: bool) -> Result<(), String> {
         ocr_warming: Arc::default(),
         asked_permission: false,
         notice_until: None,
-        check_at: crate::update::RELEASE.map(|_| Instant::now() + Duration::from_secs(15)),
         checking: false,
         installed: None,
         tray: None,
@@ -287,6 +285,13 @@ impl App {
         #[cfg(not(target_os = "macos"))]
         let tray = tray.with_icon(icon);
         self.tray = Some(tray.build().map_err(|e| e.to_string())?);
+        if self.settings.hide_icon
+            && let Err(error) = self.set_icon_hidden(true)
+        {
+            self.settings.hide_icon = false;
+            self.settings.save(&mut Preferences);
+            self.notice(error);
+        }
         if let Some((command, _)) = self.register_hotkeys().first() {
             let text = t(
                 "Phím tắt đang bị app khác dùng",
@@ -319,11 +324,7 @@ impl App {
         if crate::update::RELEASE.is_some() {
             let label = match &self.installed {
                 Some(v) => format!("{} v{v}", t("Mở lại để dùng", "Reopen to use")),
-                None => format!(
-                    "{} · v{}",
-                    t("Kiểm tra cập nhật", "Check for updates"),
-                    crate::update::VERSION
-                ),
+                None => format!("Auto Update · v{}", crate::update::VERSION),
             };
             add("update", &label)?;
         }
@@ -343,6 +344,10 @@ impl App {
             let Some(key) = self.settings.shortcut(command) else {
                 continue;
             };
+            if self.settings.hide_icon && key == settings_key() {
+                refused.push((command, shortcut_label(key)));
+                continue;
+            }
             match manager.register(key) {
                 Ok(()) => self.registered.push(key),
                 Err(e) => refused.push((command, e.to_string())),
@@ -357,6 +362,33 @@ impl App {
                 let _ = manager.unregister(key);
             }
         }
+    }
+
+    // Keep this binding active even while recording capture shortcuts.
+    fn set_icon_hidden(&self, hidden: bool) -> Result<(), String> {
+        let (Some(manager), Some(tray)) = (&self.hotkeys, &self.tray) else {
+            return Err(t("Chưa sẵn sàng", "Not ready").into());
+        };
+        let key = settings_key();
+        if hidden
+            && (self.settings.command_for(key.id()).is_some() || manager.register(key).is_err())
+        {
+            let message = t(
+                "Không thể ẩn, phím mở Cài đặt đang bận",
+                "Cannot hide, settings shortcut in use",
+            );
+            return Err(format!("{message}: {}", shortcut_label(key)));
+        }
+        if let Err(error) = tray.set_visible(!hidden) {
+            if hidden {
+                let _ = manager.unregister(key);
+            }
+            return Err(error.to_string());
+        }
+        if !hidden {
+            let _ = manager.unregister(key);
+        }
+        Ok(())
     }
 
     fn open_settings(&mut self, event_loop: &ActiveEventLoop) {
@@ -443,6 +475,21 @@ impl App {
             self.stop_recording();
         }
         match change {
+            Change::HideIcon(hidden) => match self.set_icon_hidden(hidden) {
+                Ok(()) => self.settings.hide_icon = hidden,
+                Err(error) => {
+                    if let Some(window) = &mut self.settings_window {
+                        window.ui.error = Some(error);
+                    }
+                    return;
+                }
+            },
+            Change::ShowSupport(support) => {
+                if let Some(window) = &mut self.settings_window {
+                    window.ui.support = support;
+                }
+                return;
+            }
             Change::Language(lang) => self.settings.lang = lang,
             Change::ResetFolder => self.settings.folder = None,
             Change::Clear(command) => return self.assign(command, None),
@@ -536,16 +583,16 @@ impl App {
         }
     }
 
-    fn check_update(&mut self, manual: bool) {
+    fn check_update(&mut self) {
         if self.checking || self.installed.is_some() || crate::update::RELEASE.is_none() {
             return;
         }
         self.checking = true;
-        self.check_at = None;
+        self.notice(t("Đang kiểm tra cập nhật…", "Checking for updates…").into());
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             let result = crate::update::install_newer();
-            let _ = proxy.send_event(Event::Updated(manual, result));
+            let _ = proxy.send_event(Event::Updated(result));
         });
     }
 
@@ -956,7 +1003,9 @@ impl ApplicationHandler<Event> for App {
         match event {
             Event::Run(command) => self.capture(command),
             Event::Hotkey(id) => {
-                if let Some(command) = self.settings.command_for(id) {
+                if self.settings.hide_icon && id == settings_key().id() {
+                    self.open_settings(event_loop);
+                } else if let Some(command) = self.settings.command_for(id) {
                     self.capture(command);
                 }
             }
@@ -964,15 +1013,13 @@ impl ApplicationHandler<Event> for App {
                 if self.installed.is_some() {
                     self.notice(t("Thoát và mở lại QuickCrop", "Quit and reopen QuickCrop").into());
                 } else {
-                    self.check_update(true);
+                    self.check_update();
                 }
             }
-            Event::Updated(manual, result) => {
+            Event::Updated(result) => {
                 self.checking = false;
-                self.check_at = Some(Instant::now() + Duration::from_secs(24 * 3600));
                 match result {
                     Ok(Some(version)) => {
-                        self.check_at = None;
                         self.installed = Some(version.clone());
                         if let (Some(tray), Ok(menu)) = (&self.tray, self.menu()) {
                             tray.set_menu(Some(Box::new(menu)));
@@ -982,11 +1029,10 @@ impl ApplicationHandler<Event> for App {
                             t("Mở lại để dùng", "Reopen to use")
                         ));
                     }
-                    Ok(None) if manual => {
+                    Ok(None) => {
                         self.notice(t("Đang dùng bản mới nhất", "Already up to date").into())
                     }
-                    Err(message) if manual => self.notice(message),
-                    _ => {}
+                    Err(message) => self.notice(message),
                 }
             }
             Event::OpenSettings => self.open_settings(event_loop),
@@ -1072,9 +1118,6 @@ impl ApplicationHandler<Event> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         self.fade(now);
-        if self.check_at.is_some_and(|t| t <= now) {
-            self.check_update(false);
-        }
         for i in 0..self.panes.len() {
             if !self.state.fading() && self.panes[i].repaint_at.is_some_and(|t| t <= now) {
                 self.panes[i].repaint_at = None;
@@ -1130,7 +1173,6 @@ impl ApplicationHandler<Event> for App {
         };
         let next = [
             pane_repaint,
-            self.check_at,
             self.refocus_at,
             settings_repaint,
             self.notice_until,

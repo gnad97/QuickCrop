@@ -10,15 +10,15 @@ QuickCrop là ứng dụng chụp và chỉnh sửa ảnh màn hình viết bằ
 
 Bản Linux cần phiên đăng nhập X11, D-Bus và khay hệ thống hỗ trợ StatusNotifierItem.
 Wayland và XWayland chưa được hỗ trợ. Có thể dùng `quickcrop --settings` để mở cửa sổ cài đặt ngay khi khởi động.
-Trên Windows và Linux, thay ⌘ trong bảng bằng Ctrl và ⇧ bằng Shift.
-Phím mặc định là **Ctrl+Shift+2** để chụp vùng và **Ctrl+Shift+1** để nhận dạng chữ.
+Trên Windows và Linux, **PrtSc** chụp vùng, **Shift+PrtSc** chụp toàn màn hình và **Ctrl+PrtSc** nhận dạng chữ. Nếu hệ thống đang dùng PrtSc, hãy tắt phím chụp mặc định của hệ thống hoặc đổi phím trong QuickCrop.
+Trong trình sửa ảnh, thay ⌘ trong bảng bằng Ctrl và ⇧ bằng Shift.
 
 ## Dùng
 
 | Phím | Việc |
 |---|---|
-| ⇧⌘2 | Chụp: kéo để chọn vùng; Enter để lấy cả màn hình |
-| ⇧⌘1 | OCR: chọn vùng, chữ được chép thẳng vào clipboard |
+| ⇧⌘2 (macOS) | Chụp: kéo để chọn vùng; Enter để lấy cả màn hình |
+| ⇧⌘1 (macOS) | OCR: chọn vùng, chữ được chép thẳng vào clipboard |
 | Menu → Sửa ảnh từ clipboard | Mở ảnh vừa sao chép để vẽ, cắt, OCR; phím tắt đặt trong Cài đặt |
 | V | Di chuyển vùng chọn hoặc chú thích |
 | R, O | Hình chữ nhật, hình elip |
@@ -48,6 +48,8 @@ Nếu chép nhiều lần liên tiếp, kết quả OCR cũ sẽ không ghi đè
 
 ## Cài đặt
 
+Khi ẩn biểu tượng, mở lại Cài đặt bằng **⌥⇧⌘K** trên macOS hoặc **Ctrl+Alt+Shift+K** trên Windows và Linux. Nếu phím này đang bận, QuickCrop giữ biểu tượng để bạn vẫn mở được menu.
+
 Mở **Cài đặt…** từ biểu tượng trên thanh menu để đổi phím tắt, ngôn ngữ (Tiếng Việt, English), nơi lưu ảnh
 và bật mở cùng máy. macOS lưu trong preferences (`defaults read app.quickcrop.QuickCrop`).
 Windows dùng `%APPDATA%\QuickCrop`, Linux dùng `$XDG_CONFIG_HOME/QuickCrop` (mặc định `~/.config/QuickCrop`).
@@ -57,7 +59,7 @@ Windows dùng `%APPDATA%\QuickCrop`, Linux dùng `$XDG_CONFIG_HOME/QuickCrop` (m
 
 Trên Windows, mở tệp `.exe` trực tiếp. Nếu cần OCR, cài tính năng nhận dạng ký tự cho ngôn ngữ muốn dùng trong cài đặt ngôn ngữ của Windows.
 
-Trên Linux, giải nén gói đúng kiến trúc rồi chạy `./quickcrop`. Máy cần driver Vulkan của GPU, X11 và phông chữ hệ thống.
+Trên Linux, giải nén gói rồi chạy `./$(uname -m)/quickcrop`. Máy cần driver Vulkan của GPU, X11 và phông chữ hệ thống.
 Ví dụ cài các thư viện và công cụ phụ trợ trên Debian hoặc Ubuntu bằng lệnh sau.
 
 ```sh
@@ -114,14 +116,14 @@ Script tạo màn hình ảo, clipboard và thư mục tạm để kiểm tra ph
 
 ## Phát hành và tự cập nhật
 
-Nhánh phát hành là `master`. Mỗi lần push lên nhánh này, GitHub Actions chạy kiểm thử và build bản compact cho macOS Universal (Apple Silicon và Intel), Windows x64, Linux X11 x64 và ARM64. Chỉ khi đủ bốn gói, CI mới ký, tạo tag và đăng [GitHub Release](https://github.com/gnad97/QuickCrop/releases/latest). Bản đầu là `v0.1.0`. Mỗi lần phát hành tiếp theo tăng số cuối của tag lớn nhất. Tăng `package.version` trong Cargo.toml nếu muốn đặt mốc phiên bản cao hơn. Có thể chạy thủ công **Actions → Desktop release → Run workflow** trên `master`.
+Nhánh phát hành là `master`. Mỗi lần push lên nhánh này, GitHub Actions chạy kiểm thử và build bản compact cho macOS Universal (Apple Silicon và Intel), Windows x64, Linux X11 x64 và ARM64. CI gộp hai kiến trúc Linux vào một tệp tar.gz rồi ký ba gói, tạo tag và đăng [GitHub Release](https://github.com/gnad97/QuickCrop/releases/latest). Bản đầu là `v0.0.1`. Mỗi lần phát hành tiếp theo tăng số cuối của tag lớn nhất. Tăng `package.version` trong Cargo.toml nếu muốn đặt mốc phiên bản cao hơn. Có thể chạy thủ công **Actions → Desktop release → Run workflow** trên `master`.
 
 - macOS dùng file ZIP. Giải nén và chuyển QuickCrop.app vào thư mục có quyền ghi như `~/Applications`. Bản CI ký ad hoc, chưa notarize bằng Apple Developer ID. macOS có thể yêu cầu cấp lại quyền chụp màn hình sau cập nhật.
 - Windows dùng tệp EXE trong thư mục có quyền ghi. Bản thử chưa ký Authenticode.
-- Linux tải đúng tệp theo kiến trúc, đổi tên thành `quickcrop` và chạy `chmod +x quickcrop` trước lần mở đầu tiên.
+- Linux dùng `QuickCrop-linux.tar.gz`. Chạy `./x86_64/quickcrop` trên máy x64 hoặc `./aarch64/quickcrop` trên ARM64.
 
-Bản phát hành kiểm tra sau khi mở 15 giây và mỗi 24 giờ. Có thể chọn **Kiểm tra cập nhật** trên menu khay hệ thống. Repo riêng tư cần [GitHub CLI](https://cli.github.com/) đã đăng nhập bằng `gh auth login` với quyền đọc repo. App không chứa token. Nếu thiếu quyền hoặc đang offline, có thể tiếp tục dùng bản hiện tại.
+QuickCrop chỉ kiểm tra và cài bản mới khi bạn chọn **Auto Update** trên menu khay hệ thống. Không có lịch kiểm tra khi mở app hoặc theo ngày. Repo riêng tư cần [GitHub CLI](https://cli.github.com/) đã đăng nhập bằng `gh auth login` với quyền đọc repo. App không chứa token. Nếu thiếu quyền hoặc đang offline, có thể tiếp tục dùng bản hiện tại.
 
-QuickCrop chỉ cài phiên bản cao hơn có chữ ký Ed25519 hợp lệ cho đúng tag, tên gói và nội dung. Mở lại app để chạy phiên bản vừa cài. Build phát triển không tự cập nhật. Dùng `quickcrop --version` để xem phiên bản. Để kiểm tra gói mới nhất trên máy phát triển mà không cài, chạy `cargo test --locked verify_latest_without_installing -- --ignored`.
+QuickCrop chỉ cài phiên bản cao hơn có chữ ký Ed25519 hợp lệ cho đúng tag, tên gói và nội dung. Chữ ký nằm trong phần ghi chú ẩn của bản phát hành. Mở lại app để chạy phiên bản vừa cài. Build phát triển không tự cập nhật. Dùng `quickcrop --version` để xem phiên bản. Để kiểm tra gói mới nhất trên máy phát triển mà không cài, chạy `cargo test --locked verify_latest_without_installing -- --ignored`.
 
 Khóa riêng PEM nằm trong GitHub Actions Secret `QUICKCROP_SIGNING_KEY`. Khóa công khai tương ứng nằm trong `packaging/update-key.bin`. Nếu thay khóa mà không có bước chuyển tiếp, các bản đã cài phải được nâng cấp thủ công. Chỉ cho phép người tin cậy sửa workflow và push lên nhánh phát hành.

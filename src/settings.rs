@@ -53,6 +53,7 @@ pub trait Store {
 #[derive(Clone, PartialEq, Debug)]
 pub struct Settings {
     pub lang: Lang,
+    pub hide_icon: bool,
     /// In the order of `Command::ALL`.
     shortcuts: [Option<HotKey>; 4],
     /// Where screenshots are saved; the desktop unless chosen otherwise.
@@ -68,15 +69,22 @@ pub enum Refusal {
 
 impl Default for Settings {
     fn default() -> Self {
-        let main = if cfg!(target_os = "macos") {
-            Modifiers::META
+        let key = |mods, code| Some(HotKey::new(Some(mods), code));
+        let shortcuts = if cfg!(target_os = "macos") {
+            let mods = Modifiers::SHIFT | Modifiers::META;
+            [key(mods, Code::Digit2), None, key(mods, Code::Digit1), None]
         } else {
-            Modifiers::CONTROL
+            [
+                key(Modifiers::empty(), Code::PrintScreen),
+                key(Modifiers::SHIFT, Code::PrintScreen),
+                key(Modifiers::CONTROL, Code::PrintScreen),
+                None,
+            ]
         };
-        let key = |code| Some(HotKey::new(Some(Modifiers::SHIFT | main), code));
         Self {
             lang: Lang::Vi,
-            shortcuts: [key(Code::Digit2), None, key(Code::Digit1), None],
+            hide_icon: false,
+            shortcuts,
             folder: None,
         }
     }
@@ -84,7 +92,10 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(store: &dyn Store) -> Self {
-        let mut settings = Self::default();
+        let mut settings = Self {
+            hide_icon: store.get("hideIcon").as_deref() == Some("1"),
+            ..Self::default()
+        };
         if store.get("language").as_deref() == Some("en") {
             settings.lang = Lang::En;
         }
@@ -100,6 +111,7 @@ impl Settings {
 
     pub fn save(&self, store: &mut dyn Store) {
         let defaults = Self::default();
+        store.set("hideIcon", self.hide_icon.then_some("1"));
         store.set("language", (self.lang == Lang::En).then_some("en"));
         for (i, command) in Command::ALL.into_iter().enumerate() {
             let text = self.shortcuts[i].map(|k| k.to_string()).unwrap_or_default();
@@ -175,13 +187,25 @@ impl Settings {
     }
 }
 
+/// Reserved only while the tray icon is hidden.
+pub fn settings_key() -> HotKey {
+    let main = if cfg!(target_os = "macos") {
+        Modifiers::META
+    } else {
+        Modifiers::CONTROL
+    };
+    HotKey::new(Some(main | Modifiers::ALT | Modifiers::SHIFT), Code::KeyK)
+}
+
 /// Whether a key combination is safe to grab from every other app.
 pub fn is_usable(mods: Modifiers, code: Code) -> bool {
     let name = code.to_string();
     let function = name
         .strip_prefix('F')
         .is_some_and(|n| n.parse::<u8>().is_ok());
-    function || mods.intersects(Modifiers::META | Modifiers::CONTROL | Modifiers::ALT)
+    code == Code::PrintScreen
+        || function
+        || mods.intersects(Modifiers::META | Modifiers::CONTROL | Modifiers::ALT)
 }
 
 /// How a shortcut is written in menus, like ⇧⌘2.
@@ -212,6 +236,7 @@ pub fn shortcut_label(key: HotKey) -> String {
         .or_else(|| name.strip_prefix("Key"))
         .unwrap_or(&name);
     text.push_str(match short {
+        "PrintScreen" => "PrtSc",
         "Minus" => "-",
         "Equal" => "=",
         "BracketLeft" => "[",
@@ -261,6 +286,7 @@ mod tests {
 
         let mut s = Settings {
             lang: Lang::En,
+            hide_icon: true,
             folder: Some("/tmp/x y".into()),
             ..Default::default()
         };
@@ -358,6 +384,25 @@ mod tests {
         assert_eq!(s.shortcut(Command::Region), new);
         let taken = s.try_assign(Command::Ocr, new, |_| panic!("nothing to register"));
         assert_eq!(taken, Err(Refusal::UsedBy(Command::Region)));
+    }
+
+    #[test]
+    fn capture_defaults_are_distinct_and_recordable() {
+        let defaults = Settings::default();
+        let labels = if cfg!(target_os = "macos") {
+            ["⇧⌘2", "", "⇧⌘1", ""]
+        } else {
+            ["PrtSc", "Shift+PrtSc", "Ctrl+PrtSc", ""]
+        };
+        for (command, label) in Command::ALL.into_iter().zip(labels) {
+            let key = defaults.shortcut(command);
+            assert_eq!(key.map(shortcut_label).unwrap_or_default(), label);
+            if let Some(key) = key {
+                assert!(is_usable(key.mods, key.key));
+                assert_eq!(defaults.command_for(key.id()), Some(command));
+                assert_eq!(key.to_string().parse::<HotKey>().unwrap(), key);
+            }
+        }
     }
 
     #[test]
