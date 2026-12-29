@@ -125,6 +125,8 @@ pub struct App {
     #[cfg(target_os = "linux")]
     portal_keys: [String; 4],
     hotkeys: Option<GlobalHotKeyManager>,
+    #[cfg(windows)]
+    print_screen: Option<platform::PrintScreenHook>,
     /// The shortcuts currently registered with the system.
     registered: Vec<HotKey>,
     settings: Settings,
@@ -202,6 +204,8 @@ pub fn run(bench: u32, open_settings: bool) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         portal_keys: Default::default(),
         hotkeys: None,
+        #[cfg(windows)]
+        print_screen: None,
         registered: Vec::new(),
         settings,
         settings_window: None,
@@ -419,12 +423,24 @@ impl App {
         let Some(manager) = &self.hotkeys else {
             return refused;
         };
+        #[cfg(windows)]
+        {
+            let proxy = self.proxy.clone();
+            self.print_screen = platform::PrintScreenHook::install(&self.settings, move |id| {
+                let _ = proxy.send_event(Event::Hotkey(id));
+            });
+        }
         for command in Command::ALL {
             let Some(key) = self.settings.shortcut(command) else {
                 continue;
             };
             if self.icon_hidden && key == settings_key() {
                 refused.push((command, shortcut_label(key)));
+                continue;
+            }
+            // Fall back to ordinary registration if Windows refused the hook.
+            #[cfg(windows)]
+            if self.print_screen.is_some() && key.key == global_hotkey::hotkey::Code::PrintScreen {
                 continue;
             }
             match manager.register(key) {
@@ -436,6 +452,10 @@ impl App {
     }
 
     fn release_hotkeys(&mut self) {
+        #[cfg(windows)]
+        {
+            self.print_screen = None;
+        }
         if let Some(manager) = &self.hotkeys {
             for key in self.registered.drain(..) {
                 let _ = manager.unregister(key);
@@ -1275,7 +1295,10 @@ impl ApplicationHandler<Event> for App {
             }
             _ => {}
         }
-        self.carry_selection(i, &event);
+        // Avoid enumerating monitors on every drag event on a single display.
+        if self.panes.len() > 1 {
+            self.carry_selection(i, &event);
+        }
         if self.panes[i].is_parked()
             && let Some(editing) = self.panes.iter().position(Pane::is_editing)
         {

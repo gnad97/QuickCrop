@@ -16,6 +16,7 @@ pub(super) struct Monitor {
     pub primary: bool,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Monitor {
     fn contains(self, (x, y): (i32, i32)) -> bool {
         x >= self.x
@@ -49,6 +50,19 @@ pub fn main_display() -> Option<u32> {
         .map(|m| m.id)
 }
 
+#[cfg(windows)]
+pub fn display_under_cursor() -> Option<u32> {
+    // This runs for every pointer move when dragging across displays.
+    use windows::Win32::{
+        Foundation::POINT,
+        Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint},
+    };
+    let (x, y) = cursor()?;
+    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) };
+    (!monitor.is_invalid()).then_some(monitor.0 as u32)
+}
+
+#[cfg(target_os = "linux")]
 pub fn display_under_cursor() -> Option<u32> {
     if super::is_wayland() {
         return Some(0);
@@ -73,6 +87,8 @@ pub fn capture_display(_: &Displays, id: u32) -> Result<Frame, String> {
 }
 
 pub fn prepare_overlay(window: &Window) {
+    #[cfg(windows)]
+    super::win::disable_overlay_transitions(window);
     window.set_window_level(WindowLevel::AlwaysOnTop);
 }
 

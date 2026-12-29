@@ -1,9 +1,11 @@
 //! Windows desktop capture, native folder picker and Windows OCR.
+mod print_screen;
 use super::{Frame, desktop::Monitor};
 use egui_winit::winit::{
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
     window::Window,
 };
+pub use print_screen::PrintScreenHook;
 use std::path::{Path, PathBuf};
 use windows::{
     Graphics::Imaging::{BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat},
@@ -20,6 +22,29 @@ use windows::{
 
 pub const UI_FONTS: &[&str] = &[r"C:\Windows\Fonts\segoeui.ttf"];
 pub const SYMBOL_FONTS: &[&str] = &[r"C:\Windows\Fonts\seguisym.ttf"];
+
+/// DWM animates the first show of each window, scaling the captured desktop
+/// over the real one. Subsequent shows reuse the HWND and skip that animation.
+pub(super) fn disable_overlay_transitions(window: &Window) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut _);
+    let disabled = BOOL(1);
+    // SAFETY: the window and BOOL remain live throughout the synchronous call.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            std::ptr::from_ref(&disabled).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        );
+    }
+}
 
 pub(super) fn monitors() -> Vec<Monitor> {
     unsafe extern "system" fn collect(handle: HMONITOR, _: HDC, _: *mut RECT, ctx: LPARAM) -> BOOL {
@@ -114,14 +139,17 @@ pub(super) fn capture(m: Monitor) -> Result<Frame, String> {
                     status.and_then(|_| GdiFlush().ok())
                 };
                 let frame = copied.map(|_| {
-                    let mut bgra = std::slice::from_raw_parts(
-                        bits.cast::<u8>(),
-                        width as usize * height as usize * 4,
-                    )
-                    .to_vec();
-                    for alpha in bgra.iter_mut().skip(3).step_by(4) {
-                        *alpha = 255;
-                    }
+                    // Set the unused DIB alpha byte while copying, so a 4K
+                    // capture doesn't need a second pass over another 32 MiB.
+                    let pixels = std::slice::from_raw_parts(
+                        bits.cast::<[u8; 4]>(),
+                        width as usize * height as usize,
+                    );
+                    let bgra = pixels
+                        .iter()
+                        .map(|&[b, g, r, _]| [b, g, r, 255])
+                        .collect::<Vec<_>>()
+                        .into_flattened();
                     Frame {
                         width,
                         height,

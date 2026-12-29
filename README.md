@@ -24,6 +24,8 @@ Bấm **Giới thiệu → Kiểm tra và cập nhật** hoặc **Auto Update** 
 
 Mở QuickCrop rồi bấm biểu tượng trên thanh menu macOS hoặc khay hệ thống Windows và Linux.
 
+Trên Windows, **PrtSc** chụp một vùng, **Shift+PrtSc** chụp toàn màn hình và **Ctrl+PrtSc** chép chữ. Khi chạy, QuickCrop ưu tiên nhận các tổ hợp PrtSc đã gán, kể cả khi Windows bật Snipping Tool. Thoát QuickCrop hoặc bỏ gán phím để trả phím cho Windows. Nếu ứng dụng khác cũng chặn phím và khởi động sau QuickCrop, hãy tắt phím đó trong ứng dụng kia.
+
 | Chọn trong menu | Cách dùng |
 | --- | --- |
 | **Chụp một vùng** | Kéo để chọn vùng. Kéo bên trong để di chuyển hoặc kéo cạnh để đổi kích thước. |
