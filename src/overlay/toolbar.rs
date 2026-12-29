@@ -228,9 +228,13 @@ fn button(
     tip: &str,
     icon: impl FnOnce(&Painter, Rect, Color32),
 ) -> bool {
-    icon_button(ui, active, enabled, icon)
-        .on_hover_text(tip)
-        .clicked()
+    let response = icon_button(ui, active, enabled, icon);
+    if response.hovered() {
+        #[cfg(not(target_os = "macos"))]
+        let tip = tip.replace("⇧⌘", "Ctrl+Shift+").replace('⌘', "Ctrl+");
+        return response.on_hover_text(tip).clicked();
+    }
+    response.clicked()
 }
 
 fn icon_button(

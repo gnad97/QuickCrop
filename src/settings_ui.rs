@@ -121,6 +121,13 @@ impl SettingsUi {
                         "Press the new shortcut. Esc: cancel. Delete: remove it.",
                     ))
                     .color(MUTED),
+                    #[cfg(not(target_os = "macos"))]
+                    _ => RichText::new(t(
+                        "Chọn tổ hợp phím chưa được hệ thống hoặc ứng dụng khác sử dụng.",
+                        "Choose a shortcut not used by the system or another app.",
+                    ))
+                    .color(MUTED),
+                    #[cfg(target_os = "macos")]
                     _ => RichText::new(t(
                         "Muốn dùng ⇧⌘3, ⇧⌘4, ⇧⌘5 thì tắt phím chụp màn hình của macOS trước.",
                         "To use ⇧⌘3, ⇧⌘4 or ⇧⌘5, first turn off the macOS screenshot shortcuts.",

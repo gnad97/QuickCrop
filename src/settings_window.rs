@@ -125,6 +125,12 @@ impl SettingsWindow {
             Key::Remove => Outcome::Recorded(None),
             Key::Shortcut(key) => Outcome::Recorded(Some(key)),
             Key::NeedsModifier => {
+                #[cfg(not(target_os = "macos"))]
+                let text = t(
+                    "Phím tắt cần có Ctrl, Alt hoặc Super.",
+                    "A shortcut needs Ctrl, Alt or Super.",
+                );
+                #[cfg(target_os = "macos")]
                 let text = t(
                     "Phím tắt cần có ⌘, ⌃ hoặc ⌥.",
                     "A shortcut needs ⌘, ⌃ or ⌥.",
@@ -229,6 +235,14 @@ mod tests {
         ] {
             let Key::Shortcut(key) = read_key(held, code) else {
                 panic!("{code:?} was not accepted");
+            };
+            let want = if cfg!(target_os = "macos") {
+                want.to_string()
+            } else {
+                want.replace('⇧', "Shift+")
+                    .replace('⌘', "Super+")
+                    .replace('⌥', "Alt+")
+                    .replace('⌃', "Ctrl+")
             };
             assert_eq!(shortcut_label(key), want);
             // It must also survive being stored as text.

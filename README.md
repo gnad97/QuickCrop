@@ -1,6 +1,17 @@
 # QuickCrop
 
-App chụp màn hình nhanh, nhẹ, viết bằng Rust. Hiện chạy trên macOS 14+; Windows và Linux sẽ được thêm sau `src/platform/`.
+QuickCrop là ứng dụng chụp và chỉnh sửa ảnh màn hình viết bằng Rust. Trình chỉnh sửa, thước đo, lấy màu và xuất PNG dùng chung mã nguồn trên ba nền tảng.
+
+| Nền tảng | Đồ họa và chụp màn hình | Nhận dạng chữ |
+|---|---|---|
+| macOS 14+ | Metal, ScreenCaptureKit | Vision |
+| Windows 10/11 (thử nghiệm) | DirectX 12, GDI | Windows OCR theo ngôn ngữ đã cài |
+| Linux X11 (thử nghiệm) | Vulkan, XRandR, TrueColor 8 bit mỗi kênh | Tesseract trên máy |
+
+Bản Linux cần phiên đăng nhập X11, D-Bus và khay hệ thống hỗ trợ StatusNotifierItem.
+Wayland và XWayland chưa được hỗ trợ. Có thể dùng `quickcrop --settings` để mở cửa sổ cài đặt ngay khi khởi động.
+Trên Windows và Linux, thay ⌘ trong bảng bằng Ctrl và ⇧ bằng Shift.
+Phím mặc định là **Ctrl+Shift+2** để chụp vùng và **Ctrl+Shift+1** để nhận dạng chữ.
 
 ## Dùng
 
@@ -8,7 +19,7 @@ App chụp màn hình nhanh, nhẹ, viết bằng Rust. Hiện chạy trên macO
 |---|---|
 | ⇧⌘2 | Chụp: kéo để chọn vùng; Enter để lấy cả màn hình |
 | ⇧⌘1 | OCR: chọn vùng, chữ được chép thẳng vào clipboard |
-| Menu → Sửa ảnh từ clipboard | Mở ảnh (hoặc file ảnh) vừa sao chép để vẽ, cắt, OCR; phím tắt đặt trong Cài đặt |
+| Menu → Sửa ảnh từ clipboard | Mở ảnh vừa sao chép để vẽ, cắt, OCR; phím tắt đặt trong Cài đặt |
 | V | Di chuyển vùng chọn hoặc chú thích |
 | R, O | Hình chữ nhật, hình elip |
 | L, ⇧L | Đường thẳng, mũi tên (A cũng vẽ mũi tên) |
@@ -30,35 +41,51 @@ App chụp màn hình nhanh, nhẹ, viết bằng Rust. Hiện chạy trên macO
 Thước dò màu theo bốn hướng đến cạnh gần nhất hoặc biên vùng chọn. Nền phẳng cho số đo rõ nhất.
 Đường đo chỉ hiện trong trình sửa ảnh, không đi vào ảnh lưu hay sao chép.
 
-Khi sửa ảnh từ clipboard, QuickCrop nhận file hoặc dữ liệu ảnh tối đa 128 MiB,
-tối đa 67.108.864 pixel và mỗi chiều phải nằm trong giới hạn texture của GPU.
+Ảnh từ clipboard được giới hạn ở 67.108.864 pixel và mỗi chiều phải nằm trong giới hạn texture của GPU.
+macOS còn nhận file ảnh vừa chép trong Finder và giới hạn dữ liệu đầu vào ở 128 MiB.
+Trên Windows và Linux, hãy dùng lệnh sao chép ảnh trong ứng dụng đang xem ảnh.
 Nếu chép nhiều lần liên tiếp, kết quả OCR cũ sẽ không ghi đè lần chép mới hơn trong QuickCrop.
 
 ## Cài đặt
 
 Mở **Cài đặt…** từ biểu tượng trên thanh menu để đổi phím tắt, ngôn ngữ (Tiếng Việt, English), nơi lưu ảnh
-và bật mở cùng máy. App không tạo thư mục hay file cấu hình riêng: cài đặt nằm trong preferences của macOS
-(`defaults read app.quickcrop.QuickCrop`).
+và bật mở cùng máy. macOS lưu trong preferences (`defaults read app.quickcrop.QuickCrop`).
+Windows dùng `%APPDATA%\QuickCrop`, Linux dùng `$XDG_CONFIG_HOME/QuickCrop` (mặc định `~/.config/QuickCrop`).
+Đặt chương trình ở vị trí cố định trước khi bật mở cùng máy.
+
+## Dùng bản thử Windows và Linux
+
+Trên Windows, mở tệp `.exe` trực tiếp. Nếu cần OCR, cài tính năng nhận dạng ký tự cho ngôn ngữ muốn dùng trong cài đặt ngôn ngữ của Windows.
+
+Trên Linux, giải nén gói đúng kiến trúc rồi chạy `./quickcrop`. Máy cần driver Vulkan của GPU, X11 và phông chữ hệ thống.
+Ví dụ cài các thư viện và công cụ phụ trợ trên Debian hoặc Ubuntu bằng lệnh sau.
+
+```sh
+sudo apt install libvulkan1 mesa-vulkan-drivers libx11-xcb1 libxkbcommon-x11-0 libxrandr2 libxcursor1 libxi6 libxinerama1 libxfixes3 fonts-dejavu-core xdg-utils zenity tesseract-ocr tesseract-ocr-eng tesseract-ocr-vie
+```
+
+Zenity hoặc KDialog dùng cho hộp chọn thư mục. Tesseract chỉ cần cho OCR. QuickCrop ưu tiên các gói `eng` và `vie` nếu có.
 
 ## Build
 
 ```sh
 ./scripts/bundle-macos.sh      # tạo dist/QuickCrop.app
+cargo build --locked --profile compact --no-default-features  # Windows, Linux
 cargo build --profile quick    # build nhanh khi phát triển
 cargo test
 ```
 
 Bản đóng gói sử dụng profile `compact` với LTO toàn bộ, tối ưu kích thước các thư viện
 và giữ mức tối ưu tốc độ 3 cho mã QuickCrop. Trên macOS, wgpu dùng Metal.
-Các nền tảng khác giữ cấu hình mặc định của egui-wgpu và egui-winit.
+Windows tạo `target/compact/quickcrop.exe`, Linux tạo `target/compact/quickcrop`.
 
-Lần chạy đầu cần cấp quyền **Ghi màn hình** rồi mở lại app. Script ký app bằng chứng chỉ
+Trên macOS, lần chạy đầu cần cấp quyền **Ghi màn hình** rồi mở lại app. Script ký app bằng chứng chỉ
 tự tạo `QuickCrop` trong Keychain nếu có, nhờ vậy quyền được giữ qua các bản build. Không có chứng chỉ này thì app
 được ký ad hoc và macOS sẽ hỏi lại quyền sau mỗi lần build. Dùng chứng chỉ khác bằng `QUICKCROP_SIGN_IDENTITY`.
 
 ## OCR
 
-Dùng Vision của macOS, chạy hoàn toàn trên máy. Sau mỗi bản build mới, macOS cần vài phút để chuẩn bị model;
+Các nền tảng đều nhận dạng chữ trên máy. Trên macOS, QuickCrop dùng Vision. Sau mỗi bản build mới, macOS cần vài phút để chuẩn bị model;
 app tự làm việc này ở nền khi mở lần đầu. Tiếng Hy Lạp và Do Thái chưa được Vision hỗ trợ.
 
 ## Công cụ phát triển
@@ -79,3 +106,8 @@ quickcrop --ocr-languages         # các ngôn ngữ máy này hỗ trợ
 `--bench-pipeline` chạy 6 lần trên màn hình chính, giữ ảnh trong bộ nhớ và không ghi clipboard.
 Lần đầu bao gồm khởi động. Thời gian xuất bao gồm gửi lệnh GPU, chờ kết quả và đổi sang RGBA,
 chưa tính mã hóa PNG. Nếu chưa có quyền Ghi màn hình, lệnh chỉ đo xuất ảnh với dữ liệu 4K tổng hợp.
+
+### Kiểm thử Linux X11
+
+Sau khi build bản compact, chạy `./scripts/test-linux-x11.sh`. Cần Xvfb, xauth, dbus-run-session, xclip và xdotool.
+Script tạo màn hình ảo, clipboard và thư mục tạm để kiểm tra phím chụp vùng, Tab lấy mã HEX, Ctrl+C chép ảnh và Ctrl+S lưu PNG.

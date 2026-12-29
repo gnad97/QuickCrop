@@ -1,4 +1,4 @@
-//! User settings. Stored in the system's per-app preferences, not in files of our own.
+//! User settings persisted through the platform store.
 
 use std::path::PathBuf;
 
@@ -187,12 +187,21 @@ pub fn is_usable(mods: Modifiers, code: Code) -> bool {
 /// How a shortcut is written in menus, like ⇧⌘2.
 pub fn shortcut_label(key: HotKey) -> String {
     let mut text = String::new();
-    for (modifier, symbol) in [
+    #[cfg(not(target_os = "macos"))]
+    let labels = [
+        (Modifiers::CONTROL, "Ctrl+"),
+        (Modifiers::ALT, "Alt+"),
+        (Modifiers::SHIFT, "Shift+"),
+        (Modifiers::META, "Super+"),
+    ];
+    #[cfg(target_os = "macos")]
+    let labels = [
         (Modifiers::CONTROL, "⌃"),
         (Modifiers::ALT, "⌥"),
         (Modifiers::SHIFT, "⇧"),
         (Modifiers::META, "⌘"),
-    ] {
+    ];
+    for (modifier, symbol) in labels {
         if key.mods.contains(modifier) {
             text.push_str(symbol);
         }
@@ -362,11 +371,19 @@ mod tests {
         let label = |mods, code| shortcut_label(HotKey::new(Some(mods), code));
         assert_eq!(
             label(Modifiers::SHIFT | Modifiers::META, Code::Digit2),
-            "⇧⌘2"
+            if cfg!(target_os = "macos") {
+                "⇧⌘2"
+            } else {
+                "Shift+Super+2"
+            }
         );
         assert_eq!(
             label(Modifiers::CONTROL | Modifiers::ALT, Code::Slash),
-            "⌃⌥/"
+            if cfg!(target_os = "macos") {
+                "⌃⌥/"
+            } else {
+                "Ctrl+Alt+/"
+            }
         );
     }
 }

@@ -49,6 +49,18 @@ impl Pane {
             .with_decorations(false)
             .with_resizable(false)
             .with_visible(false);
+        #[cfg(windows)]
+        let attributes = {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attributes
+                .with_skip_taskbar(true)
+                .with_undecorated_shadow(false)
+        };
+        #[cfg(target_os = "linux")]
+        let attributes = {
+            use winit::platform::x11::WindowAttributesExtX11;
+            attributes.with_override_redirect(true)
+        };
         let window = event_loop
             .create_window(attributes)
             .map_err(|e| e.to_string())?;
@@ -195,7 +207,7 @@ impl Pane {
     pub fn take_focus(&self) {
         // A tray command can open the editor while the app is still hidden.
         // Explicitly unhide it before asking for the keyboard.
-        if self.is_editing() {
+        if self.is_editing() || cfg!(target_os = "linux") {
             platform::show_window(&self.window);
         } else {
             self.window.focus_window();

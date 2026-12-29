@@ -18,6 +18,7 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::gpu::{Gpu, Prepared};
 use crate::lang::{self, t};
+use crate::output;
 use crate::overlay::Action;
 use crate::pane::{Pane, Shot};
 use crate::platform::{self, Preferences};
@@ -25,7 +26,8 @@ use crate::settings::{Command, Refusal, Settings, shortcut_label};
 use crate::settings_ui::Change;
 use crate::settings_window::{Outcome, SettingsWindow};
 use crate::tray_icons::{self, Animation, TrayImage};
-use crate::{output, warmup};
+#[cfg(target_os = "macos")]
+use crate::warmup;
 
 enum Event {
     Run(Command),
@@ -122,6 +124,8 @@ pub struct App {
 pub fn run(bench: u32, open_settings: bool) -> Result<(), String> {
     let settings = Settings::load(&Preferences);
     lang::set(settings.lang);
+    #[cfg(target_os = "linux")]
+    platform::check_session()?;
     let mut builder = EventLoop::with_user_event();
     #[cfg(target_os = "macos")]
     {
@@ -148,7 +152,10 @@ pub fn run(bench: u32, open_settings: bool) -> Result<(), String> {
         clipboard: Arc::default(),
         previous_app: None,
         refocus_at: None,
+        #[cfg(target_os = "macos")]
         ocr_warming: warmup::start(),
+        #[cfg(not(target_os = "macos"))]
+        ocr_warming: Arc::default(),
         asked_permission: false,
         notice_until: None,
         tray: None,
@@ -264,8 +271,12 @@ impl App {
         })));
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(self.menu()?))
-            .with_tooltip("QuickCrop")
-            .with_icon_templated(tray_icon(TrayImage::Idle.rgba())?);
+            .with_tooltip("QuickCrop");
+        let icon = tray_icon(TrayImage::Idle.rgba())?;
+        #[cfg(target_os = "macos")]
+        let tray = tray.with_icon_templated(icon);
+        #[cfg(not(target_os = "macos"))]
+        let tray = tray.with_icon(icon);
         self.tray = Some(tray.build().map_err(|e| e.to_string())?);
         if let Some((command, _)) = self.register_hotkeys().first() {
             let text = t(
@@ -516,7 +527,10 @@ impl App {
     fn set_tray_text(&mut self, text: Option<String>) {
         self.notice_until = None;
         if let Some(tray) = &self.tray {
+            #[cfg(not(windows))]
             tray.set_title(text.map(|t| format!(" {t}")));
+            #[cfg(windows)]
+            let _ = tray.set_tooltip(Some(text.as_deref().unwrap_or("QuickCrop")));
         }
     }
 
@@ -544,7 +558,10 @@ impl App {
         if let (Some(tray), Some(animation)) = (&self.tray, &mut self.tray_image) {
             let (rgba, next) = animation.step(now);
             if let Ok(icon) = tray_icon(rgba) {
+                #[cfg(target_os = "macos")]
                 let _ = tray.set_icon_templated(Some(icon));
+                #[cfg(not(target_os = "macos"))]
+                let _ = tray.set_icon(Some(icon));
             }
             self.tray_frame_at = next;
         }
@@ -872,6 +889,14 @@ fn ms(d: Duration) -> f64 {
 }
 
 fn tray_icon(rgba: Vec<u8>) -> Result<Icon, String> {
+    #[cfg(not(target_os = "macos"))]
+    let rgba = {
+        let mut pixels = rgba;
+        for p in pixels.as_chunks_mut::<4>().0 {
+            p[..3].copy_from_slice(&[35, 150, 255]);
+        }
+        pixels
+    };
     let size = tray_icons::SIZE;
     Icon::from_rgba(rgba, size, size).map_err(|e| e.to_string())
 }
@@ -948,6 +973,7 @@ impl ApplicationHandler<Event> for App {
             return;
         };
         match event {
+            WindowEvent::CloseRequested => return self.finish(i, Action::Cancel),
             WindowEvent::RedrawRequested => return self.draw(i),
             // Until a selection starts, the keyboard follows the pointer across displays.
             WindowEvent::CursorEntered { .. } if !self.state.opening() => {

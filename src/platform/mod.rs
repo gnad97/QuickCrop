@@ -5,8 +5,18 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
-#[cfg(not(target_os = "macos"))]
-compile_error!("QuickCrop currently only has a macOS backend; Windows and Linux are planned.");
+#[cfg(any(target_os = "linux", windows))]
+mod desktop;
+#[cfg(any(target_os = "linux", windows))]
+pub use desktop::*;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(windows)]
+mod win;
+#[cfg(target_os = "linux")]
+pub use linux::*;
+#[cfg(windows)]
+pub use win::*;
 
 /// A captured display: tightly packed BGRA8 pixels in sRGB.
 pub struct Frame {

@@ -12,6 +12,7 @@ mod settings;
 mod settings_ui;
 mod settings_window;
 mod tray_icons;
+#[cfg(target_os = "macos")]
 mod warmup;
 
 #[cfg(feature = "tools")]
@@ -28,6 +29,7 @@ fn main() {
             Err("Build with --features tools to use this command".into())
         }
         ["--ocr", input] => ocr(input),
+        #[cfg(target_os = "macos")]
         ["--ocr-warmup"] => warmup::run(),
         ["--ocr-languages"] => {
             println!("{}", platform::ocr_languages().join(" "));
