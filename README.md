@@ -10,7 +10,7 @@ Chụp một vùng màn hình, đánh dấu chi tiết rồi nhấn **Enter** đ
 | --- | --- |
 | macOS 14 trở lên | Giải nén, kéo QuickCrop.app vào Applications rồi mở ứng dụng. |
 | Windows | Mở **QuickCrop-windows.exe**. Bộ cài tự chọn bản phù hợp và thêm QuickCrop vào Start. |
-| Linux | Giải nén rồi chạy **Install QuickCrop**. Ứng dụng tự chọn bản phù hợp và xuất hiện trong menu ứng dụng. |
+| Linux (glibc 2.35 trở lên, gồm Ubuntu 22.04) | Giải nén rồi chạy **Install QuickCrop**. Ứng dụng tự chọn bản phù hợp và xuất hiện trong menu ứng dụng. |
 
 Trên Wayland, desktop quản lý quyền chụp và phím tắt. Nếu thiếu biểu tượng khay hệ thống hoặc phím tắt, mở QuickCrop rồi bấm **Mở** bên cạnh thao tác trong **Chung**.
 

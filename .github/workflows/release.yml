@@ -99,7 +99,7 @@ jobs:
               cp target/compact/quickcrop.exe "dist/$ASSET"
               ;;
             Linux)
-              cargo build --locked --profile compact --no-default-features
+              ./scripts/build-linux.sh
               ./scripts/test-linux-x11.sh
               ./scripts/test-linux-wayland.sh
               LANGUAGE=vi target/compact/quickcrop --ocr assets/ocr-warmup/vi.png > "$RUNNER_TEMP/ocr.txt"
